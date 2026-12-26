@@ -140,10 +140,6 @@ MID_MARKET_STACK_TOOLS: Set[str] = {
 # ==============================================================================
 
 def _is_plausible_gleif_match(query_name: str, legal_name: str) -> bool:
-    """
-    Відсікає хибні GLEIF-збіги з інвестиційними/advisory компаніями-тезками
-    (фікс onepeloton.com -> PELOTON ADVISORY, LLC).
-    """
     q_tokens = [t for t in re.findall(r"[a-z0-9]+", (query_name or "").lower()) if len(t) >= 2]
     l_tokens = [t for t in re.findall(r"[a-z0-9]+", (legal_name or "").lower()) if len(t) >= 2]
     if not q_tokens or not l_tokens:
@@ -152,11 +148,9 @@ def _is_plausible_gleif_match(query_name: str, legal_name: str) -> bool:
     q_set = set(q_tokens)
     l_set = set(l_tokens)
 
-    # Перший значущий токен запиту має бути на початку юридичної назви
     if l_tokens[0] != q_tokens[0] and not l_tokens[0].startswith(q_tokens[0]):
         return False
 
-    # Якщо в юридичній назві є фінансово-інвестиційні маркери, яких НЕ було в запиті -> відхиляємо
     unexpected_fin = (l_set & GLEIF_FIN_ENTITY_NOISE_TOKENS) - q_set
     if unexpected_fin:
         return False
@@ -321,7 +315,6 @@ def detect_ma_rebrand_and_insolvency_v23(
     if any(fin_reg.endswith(b) for b in PARKING_AND_BROKER_DENYLIST) or FOR_SALE_TITLE_RE.search(title_low):
         return {"corporate_lifecycle_status": "DOMAIN_PARKED_OR_FOR_SALE", "redirected_parent_domain": fin_reg}
 
-    # Розрізняємо Geo-IP редірект (snipes.de -> snipesusa.com) від справжнього ребрендингу (modnakasta -> kasta)
     if (
         len(in_brand) >= 4
         and fin_brand.startswith(in_brand)
@@ -355,13 +348,6 @@ def classify_account_scale_tier(
     martech_stack_tier: str = '',
     has_lei_code: bool = False,
 ) -> Dict[str, Any]:
-    """
-    v24.5 Доказова класифікація масштабу бізнесу:
-      - Використовує Wikidata headcount, enterprise-реєстратори брендів (MarkMonitor/CSC),
-        локалізовані домени/TLS SANs, каталог SKU, найм, LEI та Enterprise MarTech.
-      - Ніколи не маркує компанії з LEI + Enterprise MarTech як `SMB / Local Scale`
-        (фікс Adidas, Sephora, Under Armour, Zooplus, Flaschenpost).
-    """
     basis: List[str] = []
     if is_marketplace:
         basis.append("Multi-brand marketplace / large platform")
@@ -435,12 +421,6 @@ def classify_martech_stack_tier(
     detected_tech_set: Set[str],
     tech_verification_tiers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """
-    v24.5 Багатосигнальна оцінка MarTech-стеку:
-      - `Enterprise` потребує або >=2 enterprise-інструментів, або 1 ключової enterprise-платформи
-        у поєднанні з глибиною підтвердженого стеку (>=3 інструменти або Mid-Market стек).
-      - `allowlisted_in_csp` повністю ігнорується.
-    """
     tiers_map = tech_verification_tiers or {}
     confirmed = sorted(
         t for t in (detected_tech_set or set())
@@ -600,10 +580,17 @@ def resolve_prospect_timezone_and_locale_v23(
     clean_html_lang = (html_lang_attr or "").strip().lower()[:2]
     supported_langs = {"uk", "de", "pl", "fr", "es", "it", "nl", "cs", "pt", "en"}
     is_global_com_brand = tld_1 in ("com", "net", "io", "org", "co", "ai", "app", "tech")
+    is_ascii_english_title = bool(
+        page_title
+        and not CYRILLIC_TEXT_RE.search(page_title)
+        and all(ord(c) < 128 for c in page_title[:45])
+    )
 
     if page_title and CYRILLIC_TEXT_RE.search(page_title):
         outreach_lang = "uk"
-    elif is_global_com_brand and clean_html_lang == "en" and not CYRILLIC_TEXT_RE.search(page_title):
+    elif is_global_com_brand and not has_strict_national_tld and (
+        clean_html_lang == "en" or (not clean_html_lang and is_ascii_english_title)
+    ):
         outreach_lang = "en"
     elif clean_html_lang == "en" and (has_strict_national_tld or tz == "Europe/Kyiv"):
         outreach_lang = default_lang if default_lang != "en" else "uk"
@@ -730,7 +717,6 @@ def enforce_outreach_compliance_guardrail(
     if not compliance_block_code or compliance_block_code == 'none':
         return next_best_action
 
-    # Захист зворотної сумісності: якщо передано bool (legacy) замість URL-рядка
     li_url_str: Optional[str] = (
         company_linkedin_people_url
         if isinstance(company_linkedin_people_url, str) and company_linkedin_people_url.strip()
@@ -770,9 +756,6 @@ def compute_account_potential_score(
     buying_intent_count: int = 0,
     scan_completeness: str = 'full',
 ) -> Optional[int]:
-    """
-    Вісь 1 (v24.5) — Account Potential Score (0–100 або None при `scan_failed` / `http_404`).
-    """
     if is_scan_failed_completeness(scan_completeness):
         return None
     if company_category == 'Non-Profit / Education / Institution':
@@ -864,9 +847,9 @@ def compute_evidence_confidence_score(
     tech_verification_tiers: Optional[Dict[str, str]] = None,
 ) -> Optional[int]:
     """
-    Вісь 2 (v24.5) — Evidence Confidence Score (0–100 або None при `scan_failed` / `http_404`):
-    Оцінює рівень доведеності даних за жорсткою ієрархією:
-      `RUNTIME_NETWORK_VERIFIED` > `CONFIGURED_IN_GTM` > `DETECTED_IN_HTML`/`DETECTED_IN_DNS` > `allowlisted_in_csp`.
+    Вісь 2 (v24.5 / Build 0.0.314) — Evidence Confidence Score (0–100 або None при `scan_failed`):
+    Оцінює рівень доведеності даних із урахуванням підтвердженого TLS і без обнулення живих сайтів
+    із підтвердженим GTM/DNS/HTML стеком при збої опціонального Playwright.
     """
     if is_scan_failed_completeness(scan_completeness):
         return None
@@ -918,14 +901,20 @@ def compute_evidence_confidence_score(
     pw_low = (pw_status_str or '').lower()
     pw_err = any(tok in pw_low for tok in ('timeout', 'error', 'blocked', 'empty', 'rejected', 'failed'))
     tls_low = (tls_trust_status or '').lower()
+    tls_valid = tls_low in ('valid_trusted_ca', 'valid_tls')
     tls_err = tls_low in ('tls_timeout', 'tls_handshake_failed', 'unreachable')
 
+    if tls_valid:
+        score += 6
     if pw_err:
-        score -= 18
+        score -= 10
     if tls_err:
         score -= 10
     if is_cached_or_seed:
         score -= 10
+
+    if confirmed_martech_count >= 1 and tls_valid and score < 12:
+        score = 12
 
     if scan_completeness != 'full':
         score = min(score, 58)
@@ -1074,9 +1063,6 @@ def compute_sales_readiness_score(
     buying_intent_count: int = 0,
     scan_completeness: str = 'full',
 ) -> Optional[int]:
-    """
-    Вісь 3 (v24.5) — Sales Readiness Score (0–100 або None при `scan_failed` / `http_404`).
-    """
     if (
         is_scan_failed_completeness(scan_completeness)
         or evidence_confidence_score is None
@@ -1132,14 +1118,6 @@ def derive_sales_readiness_status(
     compliance_blocked: bool = False,
     scan_completeness: str = 'full',
 ) -> str:
-    """
-    v24.5 Уніфікований статус готовності:
-      - `SCAN_FAILED` — реальний провал доступу (`scan_failed`/`http_404` або `None` у скорах);
-      - `SALES_READY` — `sales_readiness_score >= 70`, `evidence_confidence_score >= 55`,
-        `direct_marketing_buyer` та відсутність юридичного блоку;
-      - `ESCALATION_NEEDED` — знайдено лише CEO / Founder / Owner;
-      - `RESEARCH_PRIORITY` — високий потенціал (`account_potential_score >= 55`), потрібен пошук маркетолога або email.
-    """
     if (
         is_scan_failed_completeness(scan_completeness)
         or account_potential_score is None
@@ -1356,13 +1334,6 @@ def build_sales_hook(
     dm_buyer_fit_status: str | None = None,
     company_linkedin_people_url: str | None = None,
 ) -> Optional[str]:
-    """
-    v24.5 Evidence-Driven Sales Hook:
-      - При `scan_failed` повертає `None` (жодних вигаданих хуків).
-      - Ніколи не звертається до CEO/Founder як до покупця MarTech — вказує на відділ маркетингу.
-      - Ніколи не стверджує про відсутність sGTM (`SERVER_SIDE_TRACKING_STATUS_UNKNOWN`).
-      - Підсвічує мережево доведені проблеми (`RUNTIME_NETWORK_VERIFIED` duplicate GA4 / `CONSENT_GATED_OR_SILENT`).
-    """
     scan_comp = str(tech_info.get('tech_scan_completeness') or 'full')
     if is_scan_failed_completeness(scan_comp):
         return None
@@ -1477,11 +1448,13 @@ def build_sales_hook(
         )
 
     if ads_active_last_30d is True and not has_sgtm:
-        formats_str = ', '.join(active_ad_formats) if active_ad_formats else 'Google Ads'
+        fmt_label = ', '.join(active_ad_formats) if active_ad_formats else ''
+        badge_fmt = fmt_label or 'Verified Advertiser'
+        hook_fmt = f' ({fmt_label})' if fmt_label else ''
         return (
             f"{brand} ({company_category}{cms_str}) — Target: {dm_intro}{li_badge}. "
-            f"Stack: {stack_str} [Active Ads Verified: {formats_str}; SERVER_SIDE_TRACKING_STATUS_UNKNOWN]. "
-            f"Opening Hook: \"Saw {brand} is an active advertiser in Google Ads Transparency ({formats_str}) — "
+            f"Stack: {stack_str} [Active Ads Verified: {badge_fmt}; SERVER_SIDE_TRACKING_STATUS_UNKNOWN]. "
+            f"Opening Hook: \"Saw {brand} is an active advertiser in Google Ads Transparency{hook_fmt} — "
             f"how is your team currently validating attribution and server-side conversion match quality (API / sGTM / Workers)?\""
         )
 
