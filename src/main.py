@@ -642,7 +642,7 @@ async def publish_apify_run_executive_summary(metrics: Dict[str, int], is_final:
         await Actor.set_status_message(status_msg)
         if is_final and total > 0:
             summary_md = (
-                f"# B2B MarTech & Account Intelligence v24.5 — Executive Summary\n\n"
+                f"# B2B MarTech & Account Intelligence v24.5 (Build 0.0.314) — Executive Summary\n\n"
                 f"| Metric | Count | Share |\n|---|---|---|\n"
                 f"| **Total Domains Processed** | **{total}** | 100% |\n"
                 f"| **Successfully Scanned Domains** | **{metrics.get('valid_scanned', 0)}** | {round(metrics.get('valid_scanned', 0) * 100 / max(1, total))}% |\n"
@@ -1175,11 +1175,10 @@ async def process_domain(
             if not (tech_info['has_ga4'] and tech_info['has_gtm']):
                 pw_had_timeout_or_block = True
         else:
-            pw_proxy = await _get_playwright_proxy_url(proxy_config, canonical_domain)
             pw_locale = pw_locale_for_region(effective_region)
             pw_attempted_paths.append(normalized_final_redirect)
             pw_html, pw_url, pw_status_str, pw_incomplete, pw_main_attempts = await fetch_html_playwright_fallback(
-                normalized_final_redirect, proxy_url=pw_proxy, locale=pw_locale, max_attempts=1
+                normalized_final_redirect, proxy_url=None, locale=pw_locale, max_attempts=1, start_residential=False,
             )
             pw_attempts_count += pw_main_attempts
             pw_status_str = normalize_pw_empty_status(pw_status_str, pw_html)
@@ -1615,6 +1614,9 @@ async def process_domain(
     hiring_mkt_roles = ats_info.get('hiring_marketing_or_data_roles')
     raw_skus = wk_info.get('sitemap_estimated_skus')
     catalog_skus = int(raw_skus) if (raw_skus is not None and int(raw_skus) > 0) else None
+    # Не-маркетплейс SaaS не має товарного каталогу SKU (фікс intercom.com: 137)
+    if company_category == 'SaaS / Marketplace / Tech Platform' and not is_mp_platform:
+        catalog_skus = None
 
     scale_signals = extract_account_scale_signals(
         html, ga4_ids_count=tech_info.get('all_ga4_ids_count'),
@@ -1661,7 +1663,7 @@ async def process_domain(
             primary_sales_gap, sales_gap_confidence = 'GA4_CONSENT_GATED_OR_SILENT', 'issue_confirmed'
         elif is_eu_gdpr and tech_info.get('has_google_ads') and gads_tier != 'allowlisted_in_csp' and not tech_info.get('has_consent_mode_v2_signals') and scan_comp == 'full':
             primary_sales_gap = 'EU_CONSENT_MODE_V2_GAP'
-            sales_gap_confidence = 'issue_confirmed' if (pw_used_flag or tech_info.get('has_cookie_banner')) else 'issue_suspected'
+            sales_gap_confidence = 'issue_confirmed' if pw_used_flag else 'issue_suspected'
         elif ads_active_30d is True and not tech_info.get('has_sgtm') and xhr_analyzed and scan_comp == 'full':
             primary_sales_gap, sales_gap_confidence = 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN'
         elif confirmed_ad_pixels >= 2 and not tech_info.get('has_sgtm') and xhr_analyzed and scan_comp == 'full':
@@ -1963,7 +1965,15 @@ async def main() -> None:
             res_cfg = await Actor.create_proxy_configuration(groups=['RESIDENTIAL'])
         except Exception:
             res_cfg = None
-        configure_pw(escalation_proxy=res_cfg, max_concurrent=actor_input.get('maxBrowserConcurrency', 2))
+
+        # Автоматичний захист від OOM: на 1024MB контейнерах строго 1 Chromium-контекст
+        try:
+            container_mem_mb = int(os.environ.get('APIFY_MEMORY_MBYTES') or os.environ.get('ACTOR_MEMORY_MBYTES') or '1024')
+        except Exception:
+            container_mem_mb = 1024
+        requested_pw_conc = int(actor_input.get('maxBrowserConcurrency', 1 if container_mem_mb <= 1024 else 2))
+        safe_pw_conc = 1 if container_mem_mb <= 1024 else max(1, min(3, requested_pw_conc))
+        configure_pw(escalation_proxy=res_cfg, max_concurrent=safe_pw_conc)
 
         semaphore = asyncio.Semaphore(max_concurrency)
         thread_pool = ThreadPoolExecutor(max_workers=max(4, min(12, max_concurrency)))
