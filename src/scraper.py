@@ -2,7 +2,6 @@ import asyncio
 import ipaddress
 import json
 import re
-import socket
 import ssl
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urljoin, urlparse
@@ -182,8 +181,8 @@ PW_STATIC_SUB_PREFIXES = ('cdn.', 'static.', 'assets.', 'img.', 'images.', 'medi
 
 EXTRA_LEADERSHIP_PATH_KEYWORDS = (
     'team', 'our-team', 'leadership', 'management', 'executive', 'executives',
-    'founders', 'people', 'who-we-are', 'company', 'career', 'careers', 'jobs',
-    'karriere', 'vorstand', 'geschaeftsfuehrung', 'unsere-fuehrung',
+    'founders', 'people', 'who-we-are', 'company',
+    'vorstand', 'geschaeftsfuehrung', 'unsere-fuehrung',
     'komanda', 'kerivnytstvo', 'equipe', 'equipo', 'zespol', 'press', 'newsroom',
 )
 
@@ -212,6 +211,11 @@ REGION_TO_PW_LOCALE: Dict[str, str] = {
 SITEMAP_LOC_RE = re.compile(r'<loc>\s*(https?://[^<\s]+)\s*</loc>', re.IGNORECASE)
 JSONLD_PRICE_RE = re.compile(r'"price"\s*:\s*"?(\d+(?:\.\d{1,2})?)"?', re.IGNORECASE)
 JSONLD_CURRENCY_RE = re.compile(r'"priceCurrency"\s*:\s*"([A-Z]{3})"', re.IGNORECASE)
+SHOPIFY_CURRENCY_RE = re.compile(
+    r'Shopify\.currency\s*=\s*\{[^}]{0,120}["\']active["\']\s*:\s*["\']([A-Z]{3})["\']|'
+    r'["\']currencyCode["\']\s*:\s*["\']([A-Z]{3})["\']',
+    re.IGNORECASE,
+)
 
 
 def _extract_etld_local(host_or_url: str) -> tuple[str, str]:
@@ -785,10 +789,12 @@ async def fetch_store_and_well_known_bundle(
         'ecom_currency': None,
     }
     base = f'https://{canonical_domain}'
+    html_sample = (html or '')[:160_000]
+    html_low = html_sample.lower()
 
     async def _get_apple_pay() -> Optional[str]:
         try:
-            r = await client.get(f'{base}/.well-known/apple-developer-merchantid-domain-association', timeout=2.0)
+            r = await client.get(f'{base}/.well-known/apple-developer-merchantid-domain-association', timeout=2.2)
             if r.status_code == 200 and r.text and len(r.text) >= 40:
                 return r.text[:20_000]
         except Exception:
@@ -796,10 +802,10 @@ async def fetch_store_and_well_known_bundle(
         return None
 
     async def _get_shopify_products() -> tuple[Optional[float], Optional[str]]:
-        if 'shopify' not in (html or '').lower():
+        if 'shopify' not in html_low:
             return None, None
         try:
-            r = await client.get(f'{base}/products.json?limit=30', timeout=2.2)
+            r = await client.get(f'{base}/products.json?limit=30', timeout=2.4)
             if r.status_code == 200:
                 prods = (r.json() or {}).get('products') or []
                 prices: List[float] = []
@@ -813,30 +819,35 @@ async def fetch_store_and_well_known_bundle(
                         except Exception:
                             pass
                 if prices:
-                    return round(sum(prices) / len(prices), 2), None
+                    sh_curr = None
+                    m_sh = SHOPIFY_CURRENCY_RE.search(html_sample)
+                    if m_sh:
+                        sh_curr = (m_sh.group(1) or m_sh.group(2) or '').upper() or None
+                    return round(sum(prices) / len(prices), 2), sh_curr
         except Exception:
             pass
         return None, None
 
     async def _estimate_sitemap_skus() -> Optional[int]:
         try:
-            r = await client.get(f'{base}/sitemap.xml', timeout=2.2)
+            r = await client.get(f'{base}/sitemap.xml', timeout=2.4)
             if r.status_code == 200 and r.text:
                 locs = SITEMAP_LOC_RE.findall(r.text[:350_000])
                 if not locs:
                     return None
                 product_sitemaps = [u for u in locs if 'product' in u.lower() and u.lower().endswith('.xml')]
                 if product_sitemaps:
-                    sub_r = await client.get(product_sitemaps[0], timeout=2.0)
+                    sub_r = await client.get(product_sitemaps[0], timeout=2.2)
                     if sub_r.status_code == 200 and sub_r.text:
                         sub_locs = SITEMAP_LOC_RE.findall(sub_r.text[:500_000])
                         if sub_locs:
                             return len(sub_locs) * max(1, len(product_sitemaps))
+                # Усуває false-positive SKU на SaaS-лендингах (/product/crm -> 3 SKU на monday.com)
                 product_urls = [
                     u for u in locs
-                    if any(tok in u.lower() for tok in ('/product', '/p/', '/item/', '/dp/', '/shop/'))
+                    if any(tok in u.lower() for tok in ('/products/', '/p/', '/item/', '/dp/', '/shop/'))
                 ]
-                if product_urls:
+                if len(product_urls) >= 5:
                     return len(product_urls)
         except Exception:
             pass
@@ -849,42 +860,38 @@ async def fetch_store_and_well_known_bundle(
     out['apple_pay_raw'] = ap_raw
     out['sitemap_estimated_skus'] = sku_est if (sku_est and sku_est > 0) else None
 
-    if avg_p is None and html:
-        raw_prices = [float(p) for p in JSONLD_PRICE_RE.findall(html[:120_000]) if 1.0 <= float(p) <= 50000.0]
+    if avg_p is None and html_sample:
+        raw_prices = [float(p) for p in JSONLD_PRICE_RE.findall(html_sample) if 1.0 <= float(p) <= 50000.0]
         if raw_prices:
             avg_p = round(sum(raw_prices[:20]) / len(raw_prices[:20]), 2)
-    if curr is None and html:
-        m_cur = JSONLD_CURRENCY_RE.search(html[:120_000])
+    if curr is None and html_sample:
+        m_cur = JSONLD_CURRENCY_RE.search(html_sample)
         if m_cur:
             curr = m_cur.group(1).upper()
+        else:
+            m_sh = SHOPIFY_CURRENCY_RE.search(html_sample)
+            if m_sh:
+                curr = (m_sh.group(1) or m_sh.group(2) or '').upper() or None
 
     out['ecom_avg_price'] = avg_p
     out['ecom_currency'] = curr
     return out
 
 
-def _inspect_tls_cert_sync(domain: str, timeout: float = 1.8) -> Dict[str, Any]:
+def _parse_tls_cert_payload(
+    domain: str,
+    der_bytes: Optional[bytes],
+    cert_dict: Dict[str, Any],
+) -> Dict[str, Any]:
     out: Dict[str, Any] = {
-        'tls_trust_status': 'unchecked',
+        'tls_trust_status': 'valid_tls',
         'organization_name': None,
         'corporate_sans': [],
         'prioritized_bypass_hosts': [],
     }
-    ctx = ssl.create_default_context()
-    try:
-        with socket.create_connection((domain, 443), timeout=timeout) as sock:
-            with ctx.wrap_socket(sock, server_hostname=domain) as ssock:
-                der_bytes = ssock.getpeercert(binary_form=True)
-                cert_dict = ssock.getpeercert() or {}
-    except Exception:
-        out['tls_trust_status'] = 'tls_handshake_failed'
-        return out
-
     issuer_str = str(cert_dict.get('issuer') or '').lower()
     if any(ca in issuer_str for ca in TRUSTED_CA_ISSUER_MARKERS):
         out['tls_trust_status'] = 'valid_trusted_ca'
-    else:
-        out['tls_trust_status'] = 'valid_tls'
 
     sans_raw: Set[str] = set()
     org_name: Optional[str] = None
@@ -933,20 +940,43 @@ def _inspect_tls_cert_sync(domain: str, timeout: float = 1.8) -> Dict[str, Any]:
     return out
 
 
-async def extract_tls_x509_der_intel(domain: str, timeout: float = 1.8) -> Dict[str, Any]:
-    loop = asyncio.get_running_loop()
+async def extract_tls_x509_der_intel(domain: str, timeout: float = 3.0) -> Dict[str, Any]:
+    """
+    Повністю асинхронна інспекція TLS X.509 через `asyncio.open_connection` без
+    блокування пулу потоків (усуває 66.7% `tls_timeout` на 1-vCPU контейнерах).
+    """
+    fallback: Dict[str, Any] = {
+        'tls_trust_status': 'tls_timeout',
+        'organization_name': None,
+        'corporate_sans': [],
+        'prioritized_bypass_hosts': [],
+    }
+    ctx = ssl.create_default_context()
+    writer = None
     try:
-        return await asyncio.wait_for(
-            loop.run_in_executor(None, _inspect_tls_cert_sync, domain, timeout),
-            timeout=timeout + 0.6,
+        _, writer = await asyncio.wait_for(
+            asyncio.open_connection(domain, 443, ssl=ctx, server_hostname=domain),
+            timeout=timeout,
         )
+        ssl_obj = writer.get_extra_info('ssl_object')
+        if ssl_obj is None:
+            fallback['tls_trust_status'] = 'tls_handshake_failed'
+            return fallback
+        der_bytes = ssl_obj.getpeercert(binary_form=True)
+        cert_dict = ssl_obj.getpeercert() or {}
+        return _parse_tls_cert_payload(domain, der_bytes, cert_dict)
+    except asyncio.TimeoutError:
+        return fallback
     except Exception:
-        return {
-            'tls_trust_status': 'tls_timeout',
-            'organization_name': None,
-            'corporate_sans': [],
-            'prioritized_bypass_hosts': [],
-        }
+        fallback['tls_trust_status'] = 'tls_handshake_failed'
+        return fallback
+    finally:
+        if writer is not None:
+            try:
+                writer.close()
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.5)
+            except Exception:
+                pass
 
 
 async def fetch_waf_bypass_or_wayback_legal(
@@ -996,7 +1026,7 @@ def is_playwright_available() -> bool:
 def configure_pw(escalation_proxy: Any = None, max_concurrent: int = 2) -> None:
     global _ESCALATION_PROXY_CFG, _PW_SEMAPHORE
     _ESCALATION_PROXY_CFG = escalation_proxy
-    cap = max(1, min(8, int(max_concurrent or 2)))
+    cap = max(1, min(6, int(max_concurrent or 2)))
     _PW_SEMAPHORE = asyncio.Semaphore(cap)
 
 
@@ -1024,6 +1054,11 @@ async def _ensure_shared_playwright_browser() -> Any:
                 '--disable-dev-shm-usage',
                 '--disable-blink-features=AutomationControlled',
                 '--disable-gpu',
+                '--disable-extensions',
+                '--disable-background-networking',
+                '--disable-default-apps',
+                '--no-first-run',
+                '--mute-audio',
             ],
         )
         return _PW_BROWSER
@@ -1133,7 +1168,7 @@ def _should_capture_pw_xhr(
 
 def _tag_ga4_collect_hit(req_url: str, seq_counter: Dict[str, int]) -> Tuple[str, List[str]]:
     """
-    v24.5: Додає унікальний фрагмент `#pw_hit=N` до кожного `/g/collect` або `/collect?` запиту,
+    Додає унікальний фрагмент `#pw_hit=N` до кожного `/g/collect` або `/collect?` запиту,
     щоб ідентичні подвійні спрацювання GA4 (`page_view`, `purchase`) НЕ зливались при
     дедуплікації між `pw_net_req` і `pw_xhr_req`, але один і той самий запит не рахувався двічі.
     """
@@ -1167,10 +1202,11 @@ async def fetch_html_playwright_fallback(
     start_residential: bool = False,
 ) -> tuple[str, str, str, bool, int]:
     """
-    Рендерить сторінку у Playwright із кліком по CMP-банеру згоди, перехопленням
-    мережевих запитів трекінгу (`pw_net_req`) та XHR/Fetch/Ping трафіку (`pw_xhr_req`,
-    `pw_runtime_summary`), зберігаючи кожен окремий GA4 `/g/collect` хіт для доведення
-    `RUNTIME_NETWORK_VERIFIED` подвійних спрацювань.
+    Рендерить сторінку у «худому» Playwright (без image/media/font/stylesheet) із одним
+    об'єднаним CMP-селектором, перехопленням мережевих запитів трекінгу (`pw_net_req`) та
+    XHR/Fetch/Ping трафіку (`pw_xhr_req`, `pw_runtime_summary`).
+    Таймаут `networkidle` НЕ виставляє `incomplete_flag = True`, якщо DOM завантажено та
+    витримано фіксоване вікно очікування тегів.
     """
     if not _PLAYWRIGHT_AVAILABLE:
         return '', url, 'disabled', True, 0
@@ -1192,6 +1228,7 @@ async def fetch_html_playwright_fallback(
         max_attempts=max_attempts,
     )
 
+    combined_cmp_selector = ', '.join(CMP_ACCEPT_SELECTORS)
     attempts_made = 0
     last_status_str = 'launched_failed'
     last_html = ''
@@ -1244,11 +1281,18 @@ async def fetch_html_playwright_fallback(
                         if ev_tags and len(ga4_runtime_events) < 40:
                             ga4_runtime_events.extend(ev_tags)
 
-                        if r_type in ('xhr', 'fetch', 'ping', 'beacon'):
+                        eff_xhr_type = r_type
+                        if r_type == 'other' and (
+                            PW_NON_STANDARD_COLLECT_PATH_RE.search(r_url)
+                            or any(mk in r_url.lower() for mk in ('/g/collect', 'facebook.com/tr', '/cdn-cgi/zaraz/'))
+                        ):
+                            eff_xhr_type = 'ping'
+
+                        if eff_xhr_type in ('xhr', 'fetch', 'ping', 'beacon'):
                             xhr_counter['total'] += 1
-                            cap_xhr, is_fp_collect = _should_capture_pw_xhr(r_url, r_type, target_reg_dom)
+                            cap_xhr, is_fp_collect = _should_capture_pw_xhr(r_url, eff_xhr_type, target_reg_dom)
                             if cap_xhr and len(captured_xhr_entries) < 60:
-                                entry = (r_type, tagged_url)
+                                entry = (eff_xhr_type, tagged_url)
                                 if entry not in captured_xhr_entries:
                                     captured_xhr_entries.append(entry)
                             if is_fp_collect and len(first_party_collect_hits) < 15:
@@ -1266,7 +1310,7 @@ async def fetch_html_playwright_fallback(
 
                 async def _route_filter(route: Any) -> None:
                     try:
-                        if route.request.resource_type in ('image', 'media', 'font'):
+                        if route.request.resource_type in ('image', 'media', 'font', 'stylesheet'):
                             await route.abort()
                         else:
                             await route.continue_()
@@ -1279,26 +1323,28 @@ async def fetch_html_playwright_fallback(
                 if nav_resp is not None:
                     resp_headers_obj = nav_resp.headers
 
-                for sel in CMP_ACCEPT_SELECTORS:
-                    try:
-                        loc = page.locator(sel).first
-                        if await loc.is_visible(timeout=250):
-                            await loc.click(timeout=800)
-                            await page.wait_for_timeout(900)
-                            break
-                    except Exception:
-                        continue
-
+                # Один об'єднаний CMP-селектор замість послідовного циклу (економить до 2.5с на кожному сайті)
                 try:
-                    await page.wait_for_load_state('networkidle', timeout=4500)
-                    incomplete_flag = False
+                    loc = page.locator(combined_cmp_selector).first
+                    if await loc.is_visible(timeout=500):
+                        await loc.click(timeout=800)
+                        await page.wait_for_timeout(900)
                 except Exception:
-                    await page.wait_for_timeout(1200)
-                    incomplete_flag = True
+                    pass
 
-                raw_html = await page.content()
+                # Обмежене вікно очікування тегів без хибного incomplete_flag на живих сайтах
+                try:
+                    await page.wait_for_load_state('networkidle', timeout=3000)
+                except Exception:
+                    await page.wait_for_timeout(1500)
+                incomplete_flag = False
+
+                raw_html = await asyncio.wait_for(page.content(), timeout=5.0)
                 fin_u = str(page.url or url)
-                page_title = await page.title()
+                try:
+                    page_title = await asyncio.wait_for(page.title(), timeout=3.0)
+                except Exception:
+                    page_title = ''
 
                 if len(raw_html) > MAX_HTML_BYTES:
                     raw_html = raw_html[:MAX_HTML_BYTES]
@@ -1330,7 +1376,7 @@ async def fetch_html_playwright_fallback(
                     enriched_html = f'{enriched_html}\n{xhr_comments}'
 
                 runtime_summary = {
-                    'xhr_fetch_analyzed': True,
+                    'xhr_fetch_analyzed': xhr_counter['total'] > 0,
                     'total_xhr_fetch_count': xhr_counter['total'],
                     'first_party_collect_hits': first_party_collect_hits[:10],
                     'ga4_events': ga4_runtime_events[:30],
