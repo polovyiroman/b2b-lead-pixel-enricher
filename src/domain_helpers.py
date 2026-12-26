@@ -19,6 +19,7 @@ from .config import (
     truncate_error_msg,
 )
 from .contacts import (
+    build_company_linkedin_people_url,
     build_decision_makers_json_from_summary,
     classify_dm_source_type,
     extract_valid_phones,
@@ -54,10 +55,10 @@ SCAN_FAILED_CLASSES: set[str] = {
     'scan_failed_dns_error',
 }
 
+# v24.5: Обнуляємо скори ЛИШЕ при реальному провалі доступу до сайту,
+# а НЕ при частковому таймауті опціонального Playwright після успішного HTTP/GTM скану.
 SCAN_FAILED_COMPLETENESS: set[str] = {
-    'partial_blocked',
-    'partial_timeout',
-    'partial_empty_render',
+    'scan_failed',
     'http_404',
 }
 
@@ -89,6 +90,21 @@ KNOWN_DTC_ECOM_DOMAINS: set[str] = {
     'allbirds.com',
     'huckberry.com',
     'vovk.com',
+    'patagonia.com',
+    'hugoboss.com',
+    'sephora.com',
+    'underarmour.com',
+    'onepeloton.com',
+    'colourpop.com',
+    'ruffwear.com',
+    'snipes.de',
+    'snipesusa.com',
+    'fashionnova.com',
+    'silpo.ua',
+    'untuckit.com',
+    'rothys.com',
+    'zooplus.de',
+    'flaschenpost.de',
 }
 
 KNOWN_SAAS_FINTECH_DOMAINS: set[str] = {
@@ -128,26 +144,37 @@ KNOWN_SAAS_FINTECH_DOMAINS: set[str] = {
     'mollie.com',
     'klarna.com',
     'shopify.com',
+    'webflow.com',
+    'mailchimp.com',
+    'contentful.com',
+    'wefox.com',
+    'monobank.ua',
+    'zillow.com',
 }
 
 SAAS_FINTECH_STRONG_RE = re.compile(
-    r'\b(?:software|saas|b2b\s+platform|cloud\s+platform|work\s+management|project\s+management|'
+    r'\b(?:software|saas|b2b\s+platform|cloud\s+platform|web\s+platform|work\s+platform|'
+    r'work\s+management|project\s+management|agentic\s+workflows|'
     r'financial\s+infrastructure|payment\s+infrastructure|payments?\s+platform|payment\s+processing|'
-    r'fintech|crm|sales\s+crm|pipeline\s+management|sales\s+pipeline|workflow\s+automation|'
+    r'fintech|neobank|digital\s+bank|online\s+banking|internet\s+banking|'
+    r'insurance\s+platform|insurtech|real\s+estate\s+marketplace|'
+    r'crm|sales\s+crm|pipeline\s+management|sales\s+pipeline|workflow\s+automation|'
     r'no-?code|low-?code|api\s+platform|developer\s+platform|productivity\s+software|'
-    r'connected\s+workspace|knowledge\s+base|helpdesk|customer\s+support\s+platform|'
+    r'connected\s+workspace|shared\s+brain|knowledge\s+base|helpdesk|customer\s+support\s+platform|'
     r'hr\s+software|payroll\s+software|analytics\s+platform|marketing\s+automation|'
-    r'email\s+marketing\s+platform|customer\s+data\s+platform|cdp|call\s+tracking|'
+    r'email\s*(?:&|and)?\s*sms\s+marketing\s+platform|email\s+marketing\s+platform|'
+    r'customer\s+data\s+platform|cdp|call\s+tracking|'
     r'virtual\s+pbx|form\s+builder|document\s+workflow|e-?signature|website\s+builder|'
     r'cloud-lösung|softwarelösung|logiciel\s+saas|plateforme\s+cloud|oprogramowanie\s+dla\s+firm|'
-    r'наскрізна\s+аналітика|колтрекінг|конструктор\s+сайтів)\b',
+    r'інтернет-банкінг|онлайн-банкінг|банк\s+у\s+телефоні|наскрізна\s+аналітика|колтрекінг|конструктор\s+сайтів)\b',
     re.IGNORECASE,
 )
 
 SAAS_FINTECH_COMBO_TOKENS: tuple[str, ...] = (
     'software', 'saas', 'platform', 'infrastructure', 'payments', 'payment',
-    'crm', 'api', 'workflow', 'automation', 'workspace', 'fintech', 'cloud',
-    'billing', 'developers', 'integration', 'integrations', 'analytics',
+    'crm', 'api', 'workflow', 'workflows', 'automation', 'workspace', 'fintech', 'cloud',
+    'billing', 'developers', 'integration', 'integrations', 'analytics', 'agents', 'agentic',
+    'banking', 'insurance', 'cms', 'hosting',
 )
 
 TECH_BOOL_FIELDS = (
@@ -173,6 +200,12 @@ EU_VAT_BODY_RE = re.compile(
     r'\b(?:ATU|BE0?|DE|FR[A-Z0-9]{2}|NL|PL|CZ|IT|ES|SE|DK|FI|IE|PT)\d{8,12}\b'
 )
 
+EU_VAT_PREFIX_TO_COUNTRY: dict[str, str] = {
+    'DE': 'DE', 'AT': 'AT', 'FR': 'FR', 'NL': 'NL', 'BE': 'BE', 'PL': 'PL',
+    'IT': 'IT', 'ES': 'ES', 'PT': 'PT', 'SE': 'SE', 'DK': 'DK', 'FI': 'FI',
+    'IE': 'IE', 'CZ': 'CZ', 'RO': 'RO', 'HU': 'HU', 'SK': 'SK', 'EL': 'GR',
+}
+
 UA_SPECIFIC_CYRILLIC_RE = re.compile(r'[іїєґІЇЄҐ]')
 
 
@@ -184,13 +217,12 @@ def classify_company_category(
     html_sample: str = ''
 ) -> tuple[str, str]:
     """
-    v24.5 Посилена категоризація бізнесу (Крок 4 аудиту):
+    v24.5 Посилена категоризація бізнесу:
       1. B2B Agency / Marketing Media.
-      2. SaaS / FinTech / Infrastructure — суворий пріоритет над E-commerce, якщо в метаданих
-         наявні маркери `software`, `saas`, `platform`, `infrastructure`, `payments`, `crm`
-         (усуває хибну класифікацію Stripe, Asana, Notion, Zapier, ClickUp як E-commerce).
+      2. SaaS / FinTech / Tech Platform — суворий пріоритет над E-commerce (фікс Stripe,
+         Asana, Notion, Webflow, Mailchimp, Wefox, Monobank, Zillow).
       3. E-commerce / Retail Brand (підтверджені ритейл-домени, e-com CMS, Product Schema, кошик).
-      4. Non-Profit / Education / Institution.
+      4. Non-Profit / Education / Institution (не маркує заблокований `.org` без контенту як NPO).
       5. General Business / Corporate.
     """
     dom_low = (domain or '').lower().replace('www.', '').strip()
@@ -201,11 +233,14 @@ def classify_company_category(
     else:
         html_low = (html_sample or '').lower()
 
+    has_any_content = bool((page_title or '').strip() or (meta_desc or '').strip() or (html_sample or '').strip())
+
     agency_keywords = (
         'агентство', 'агенція', 'agency', 'digital marketing', 'діджитал-маркетинг',
         'онлайн-маркетинг', 'маркетингова агенція', 'seo agency', 'ppc agency',
         'web studio', 'веб-студія', 'розробка сайтів', 'software development',
         'медіа про інтернет-маркетинг', 'performance marketing agency', 'агентство інтернет-маркетингу',
+        'marketing partner', 'бренд-стратегії до кліку',
         'werbeagentur', 'digitalagentur', 'marketingagentur', 'online-marketing-agentur', 'seo-agentur',
         'agence digitale', 'agence web', 'agence marketing', 'agence de communication', 'agence seo',
         'agencia de marketing', 'agencia digital', 'agencia seo', 'agencia de publicidad',
@@ -220,11 +255,11 @@ def classify_company_category(
 
     is_explicit_retail = (dom_low in KNOWN_MARKETPLACE_DOMAINS or dom_low in KNOWN_DTC_ECOM_DOMAINS)
 
-    # Пріоритетна перевірка SaaS / FinTech / Infrastructure (фікс Stripe, Asana, Notion, Zapier)
+    # Пріоритетна перевірка SaaS / FinTech / Tech Platform
     if dom_low in KNOWN_SAAS_FINTECH_DOMAINS:
         return 'SaaS / Marketplace / Tech Platform', 'high'
 
-    if not is_explicit_retail:
+    if not is_explicit_retail and has_any_content:
         if SAAS_FINTECH_STRONG_RE.search(meta_text):
             return 'SaaS / Marketplace / Tech Platform', 'high'
         saas_combo_hits = sum(
@@ -232,18 +267,23 @@ def classify_company_category(
             if re.search(rf'\b{re.escape(tok)}\b', meta_text)
         )
         if saas_combo_hits >= 2 and any(
-            core in meta_text for core in ('software', 'saas', 'platform', 'infrastructure', 'payments', 'crm', 'fintech')
+            core in meta_text for core in (
+                'software', 'saas', 'platform', 'infrastructure', 'payments',
+                'crm', 'fintech', 'workspace', 'banking', 'insurance',
+            )
         ):
             return 'SaaS / Marketplace / Tech Platform', 'high'
 
     ecom_keywords = (
         'інтернет-магазин', 'интернет-магазин', 'онлайн магазин', 'online store',
+        'онлайн-супермаркет', 'доставка продуктів', 'супермаркет',
         'купити', 'купить', 'купуй', 'доставка по', 'колекція', 'бренд одягу',
         'бренд взуття', 'жіночого одягу', 'женского белья', 'каталог товарів',
-        'add to cart', 'кошик', 'shoes', 'apparel', 'clothing',
-        'млн товарів', 'знижки до', 'кешбек', 'доставка ліків', 'замовити ліки',
+        'add to cart', 'кошик', 'shoes', 'apparel', 'clothing', 'shirts', 'menswear', 'womenswear',
+        'млн товарів', 'знижки до', 'доставка ліків', 'замовити ліки',
         'аптека', 'apteka', 'ліки', 'pharmacy', 'онлайн-аптека', 'медикаменти',
         'onlineshop', 'online-shop', 'warenkorb', 'versandkostenfrei', 'jetzt kaufen', 'bestellen',
+        'tierbedarf', 'tierfutter', 'tiernahrung', 'getränkelieferdienst', 'lieferdienst',
         'parfümerie', 'parfumerie', 'drogerie', 'outdoor', 'klettern', 'bergfreunde', 'musikhaus',
         'boutique en ligne', 'livraison gratuite', 'panier', 'acheter en ligne', 'magasin en ligne',
         'tienda online', 'carrito', 'envío gratis', 'comprar online', 'tienda en línea',
@@ -254,6 +294,8 @@ def classify_company_category(
         'webbutik', 'varukorg', 'fri frakt', 'handla online', 'nettbutikk', 'handlekurv',
         'fashion', 'fashion online', 'accessories', 'footwear', 'sportswear', 'streetwear',
         'skincare', 'makeup', 'fragrance', 'cosmetics', 'beauty products', 'body care', 'shorts', 'swimwear',
+        'fitness equipment', 'exercise equipment', 'dog gear', 'dog coats', 'dog harnesses', 'outdoor gear',
+        'home improvement', 'official store', 'official online shop',
         'mode', 'bekleidung', 'kleidung', 'schuhe', 'taschen', 'accessoires',
         'damenmode', 'herrenmode', 'online-shop für mode', 'top-marken', 'versandapotheke', 'online-apotheke',
         'prêt-à-porter', 'vêtements', 'chaussures', 'sacs', 'mode en ligne',
@@ -280,21 +322,23 @@ def classify_company_category(
         'marketing performance platform', 'email service', 'automation service', 'chatbot',
         'seo', 'serp', 'keyword', 'keywords', 'backlink', 'backlinks', 'site audit', 'rank tracker',
         'customer communication', 'omnichannel', 'project tracking', 'task management',
+        'job search', 'job board', 'vacancies', 'пошук роботи',
     )
     if any(k in text for k in secondary_saas_keywords):
         return 'SaaS / Marketplace / Tech Platform', 'high'
 
+    # Тільки однозначні e-commerce SPA маркери (прибрано шумні '"variant"' і '"cart"')
     spa_ecom_markers = (
         'cdn.shopify.com',
         'myshopify.com',
         'window.shopify',
         'shopify.theme',
         '/cart.js',
-        '"cart"',
-        '"variant"',
         'add to cart',
         'add-to-cart',
         'addtocart',
+        'warenkorb',
+        'в кошик',
     )
     spa_hits = sum(1 for m in spa_ecom_markers if m in html_low or m in text)
     if spa_hits >= 2:
@@ -306,20 +350,26 @@ def classify_company_category(
         or 'googleadservices.com' in html_low
         or any(t in (detected_tech or []) for t in ('Google Ads Conversion', 'LinkedIn Insight Tag', 'Meta Pixel', 'TikTok Pixel', 'Intercom'))
     )
-    is_explicit_npo = (
-        dom_low.endswith(('.edu', '.edu.ua', '.ac.uk', '.gov', '.gov.ua', '.org', '.org.ua', '.gob.es', '.gouv.fr'))
-        or any(
-            phrase in text for phrase in (
-                'благодійний фонд', 'charitable foundation', 'громадська організація',
-                'gemeinnützige', 'eingetragener verein', 'association loi 1901',
-                'fundación sin ánimo de lucro', 'fondazione onlus', 'stichting',
-                'fundacja', 'stowarzyszenie', 'allmännyttig stiftelse'
-            )
-        )
+
+    is_strict_edu_gov_tld = dom_low.endswith(('.edu', '.edu.ua', '.ac.uk', '.gov', '.gov.ua', '.gob.es', '.gouv.fr'))
+    npo_phrases = (
+        'благодійний фонд', 'charitable foundation', 'non-profit', 'nonprofit', 'громадська організація',
+        'gemeinnützige', 'eingetragener verein', 'association loi 1901',
+        'fundación sin ánimo de lucro', 'fondazione onlus', 'stichting',
+        'fundacja', 'stowarzyszenie', 'allmännyttig stiftelse'
+    )
+    has_npo_phrase = any(phrase in text for phrase in npo_phrases)
+
+    # Для `.org` без завантаженого контенту (HTTP 403/timeout, як jooble.org) НЕ ставимо Non-Profit
+    if dom_low.endswith(('.org', '.org.ua')) and not has_any_content:
+        return 'General Business / Corporate', 'low'
+
+    is_explicit_npo = is_strict_edu_gov_tld or has_npo_phrase or (
+        dom_low.endswith(('.org', '.org.ua')) and not has_commercial_stack and has_any_content
     )
 
     if is_explicit_npo or (
-        not has_commercial_stack and any(
+        not has_commercial_stack and has_any_content and any(
             re.search(rf'\b{re.escape(w)}\b', text) for w in (
                 'університет', 'university', 'college', 'академія', 'інститут', 'ngo',
                 'universität', 'hochschule', 'université', 'universidad', 'università',
@@ -327,14 +377,14 @@ def classify_company_category(
             )
         )
     ):
-        return 'Non-Profit / Education / Institution', 'high' if is_explicit_npo else 'medium'
+        return 'Non-Profit / Education / Institution', 'high' if (is_strict_edu_gov_tld or has_npo_phrase) else 'medium'
 
     if has_commercial_stack:
         if any(k in text for k in ('platform', 'software', 'app', 'apps', 'cloud', 'security system', 'analytics')):
             return 'SaaS / Marketplace / Tech Platform', 'medium'
         return 'General Business / Corporate', 'high'
 
-    return 'General Business / Corporate', 'medium'
+    return 'General Business / Corporate', 'medium' if has_any_content else 'low'
 
 
 def is_scan_failed_completeness(
@@ -343,9 +393,10 @@ def is_scan_failed_completeness(
     err_msg: str = '',
 ) -> bool:
     """
-    v24.5 (Крок 2 P0): Повертає True, якщо сканування було заблоковано, перервано таймаутом
-    або повернуло HTTP 404/403/429. Для таких записів усі числові оцінки примусово скидаються в `None`
-    (`null`), а статус виставляється в `UNVERIFIED_SCAN_FAILED`.
+    Повертає True лише при реальному збої доступу до сайту (`scan_failed`, `http_404`,
+    або `fail_status` із класом блокування/таймауту/DNS).
+    НЕ спрацьовує на `partial_timeout` / `partial_blocked`, коли статичний HTTP+GTM скан
+    пройшов успішно і впав лише додатковий Playwright-рендер.
     """
     comp = (scan_completeness or '').strip().lower()
     if comp in SCAN_FAILED_COMPLETENESS:
@@ -477,6 +528,21 @@ def guess_region_from_domain(domain: str) -> str | None:
     return None
 
 
+def _country_from_eu_vat_or_address(
+    eu_vat: str | None = None,
+    official_address: str | None = None,
+) -> str | None:
+    if eu_vat:
+        vat_up = re.sub(r'[^A-Z0-9]', '', str(eu_vat).upper())
+        if len(vat_up) >= 8 and vat_up[:2] in EU_VAT_PREFIX_TO_COUNTRY:
+            return EU_VAT_PREFIX_TO_COUNTRY[vat_up[:2]]
+    if official_address:
+        m = re.search(r',\s*([A-Z]{2})\s*$', str(official_address).strip())
+        if m:
+            return m.group(1)
+    return None
+
+
 def resolve_effective_phone_region(canonical_domain: str, default_region: str, html: str = '') -> str:
     tld_reg = guess_region_from_domain(canonical_domain)
     if tld_reg:
@@ -498,10 +564,16 @@ def detect_country_hint(
     meta_desc: str = '',
     primary_phone: str | None = None,
     html_sample: str = '',
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
 ) -> str:
-    tld_reg = guess_region_from_domain(canonical_domain)
+    tld_reg = guess_region_from_domain(canonical_domain) or guess_region_from_domain(input_domain)
     if tld_reg:
         return tld_reg
+    vat_addr_cc = _country_from_eu_vat_or_address(eu_vat, official_address)
+    if vat_addr_cc:
+        return vat_addr_cc
     if primary_phone:
         p_clean = re.sub(r'[\s\-()]', '', primary_phone)
         if p_clean.startswith('+380'):
@@ -543,19 +615,40 @@ def derive_gdpr_jurisdiction(
     primary_phone: str | None = None,
     country_hint: str = '',
     html_sample: str = '',
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
 ) -> str:
     dom_low = (canonical_domain or '').lower().strip()
+    in_low = (input_domain or '').lower().strip()
+
+    if in_low and in_low in KNOWN_JURISDICTION_HINTS:
+        return KNOWN_JURISDICTION_HINTS[in_low]
     if dom_low in KNOWN_JURISDICTION_HINTS:
         return KNOWN_JURISDICTION_HINTS[dom_low]
 
-    if dom_low.endswith(('.uk', '.co.uk')):
-        return 'UK_GDPR'
-    if dom_low.endswith('.ch'):
-        return 'CH_FADP'
-    if dom_low.endswith('.ua'):
-        return 'UA_PDP'
-    if dom_low.endswith(EU_GDPR_TLDS):
-        return 'EU_EEA_GDPR'
+    for d_check in (dom_low, in_low):
+        if not d_check:
+            continue
+        if d_check.endswith(('.uk', '.co.uk')):
+            return 'UK_GDPR'
+        if d_check.endswith('.ch'):
+            return 'CH_FADP'
+        if d_check.endswith('.ua'):
+            return 'UA_PDP'
+        if d_check.endswith(EU_GDPR_TLDS):
+            return 'EU_EEA_GDPR'
+
+    vat_addr_cc = _country_from_eu_vat_or_address(eu_vat, official_address)
+    if vat_addr_cc:
+        if vat_addr_cc in ('GB', 'UK'):
+            return 'UK_GDPR'
+        if vat_addr_cc == 'CH':
+            return 'CH_FADP'
+        if vat_addr_cc == 'UA':
+            return 'UA_PDP'
+        if vat_addr_cc in ('DE', 'AT', 'FR', 'IT', 'ES', 'NL', 'BE', 'PL', 'SE', 'NO', 'DK', 'FI', 'PT', 'CZ', 'RO', 'HU', 'SK', 'IE', 'GR'):
+            return 'EU_EEA_GDPR'
 
     p_clean = re.sub(r'[\s\-()]', '', primary_phone or '')
     if p_clean.startswith('+44'):
@@ -574,7 +667,7 @@ def derive_gdpr_jurisdiction(
         return 'CH_FADP'
     if hint_up == 'UA':
         return 'UA_PDP'
-    if hint_up in ('DE', 'AT', 'FR', 'IT', 'ES', 'NL', 'BE', 'PL', 'SE', 'NO', 'DK', 'FI', 'PT', 'CZ', 'RO', 'HU', 'SK', 'IE'):
+    if hint_up in ('DE', 'AT', 'FR', 'IT', 'ES', 'NL', 'BE', 'PL', 'SE', 'NO', 'DK', 'FI', 'PT', 'CZ', 'RO', 'HU', 'SK', 'IE', 'GR'):
         return 'EU_EEA_GDPR'
 
     if html_sample:
@@ -607,17 +700,39 @@ def derive_data_source_sensitivity(
     return 'none'
 
 
+def _is_dach_jurisdiction_entity(
+    canonical_domain: str,
+    country_hint: str = '',
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
+) -> bool:
+    dom_low = (canonical_domain or '').lower().strip()
+    in_low = (input_domain or '').lower().strip()
+    if dom_low.endswith(('.de', '.at')) or in_low.endswith(('.de', '.at')):
+        return True
+    if (country_hint or '').upper().strip() in ('DE', 'AT'):
+        return True
+    vat_addr_cc = _country_from_eu_vat_or_address(eu_vat, official_address)
+    if vat_addr_cc in ('DE', 'AT'):
+        return True
+    return False
+
+
 def derive_legal_basis_for_processing(
     canonical_domain: str,
     country_hint: str = '',
     has_personal_data: bool = False,
     gdpr_jurisdiction: str | None = None,
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
 ) -> str:
     jur = (gdpr_jurisdiction or '').strip().upper() or derive_gdpr_jurisdiction(
-        canonical_domain, None, country_hint, ''
+        canonical_domain, None, country_hint, '',
+        input_domain=input_domain, eu_vat=eu_vat, official_address=official_address,
     )
-    dom_low = (canonical_domain or '').lower()
-    if dom_low.endswith(('.de', '.at')) or (country_hint or '').upper() in ('DE', 'AT'):
+    if _is_dach_jurisdiction_entity(canonical_domain, country_hint, input_domain, eu_vat, official_address):
         return (
             'gdpr_art_6_1_f_collection_only (DE_UWG_7_strict: unsolicited_cold_email_and_cold_calls_prohibited_without_consent; '
             'DSK_impressum_marketing_restriction_applies)'
@@ -636,10 +751,12 @@ def build_compliance_note(
     canonical_domain: str,
     country_hint: str = '',
     gdpr_jurisdiction: str | None = None,
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
 ) -> str:
-    dom_low = (canonical_domain or '').lower()
     jur = (gdpr_jurisdiction or '').strip().upper()
-    if dom_low.endswith(('.de', '.at')) or (country_hint or '').upper() in ('DE', 'AT'):
+    if _is_dach_jurisdiction_entity(canonical_domain, country_hint, input_domain, eu_vat, official_address):
         return (
             '[Actor Retention Policy: 365d] DACH Compliance Notice: Under German §7 UWG and DSK guidance, '
             'unsolicited cold email and cold telephone marketing are prohibited without prior opt-in consent, '
@@ -794,7 +911,7 @@ def compute_google_ads_confidence(
         if scan_completeness == 'partial_csp_headers':
             return 'low_csp_allowlist_only'
         return 'verified_present'
-    if scan_completeness in ('partial_blocked', 'partial_timeout', 'partial_csp_headers', 'partial_empty_render') or techs_count == 0:
+    if scan_completeness in ('partial_blocked', 'partial_timeout', 'partial_csp_headers', 'partial_empty_render', 'scan_failed') or techs_count == 0:
         return 'unknown'
     if has_cookie_banner and not pw_rendered_cleanly:
         return 'unknown_consent_gated'
@@ -805,7 +922,7 @@ def normalize_tech_info_booleans(tech_info: dict) -> None:
     comp = str(tech_info.get('tech_scan_completeness') or 'full')
     tech_list = tech_info.get('detected_technologies_list') or []
     is_hard_partial = (
-        comp in ('partial_blocked', 'partial_timeout', 'partial_empty_render', 'partial_csp_headers')
+        comp in ('partial_blocked', 'partial_timeout', 'partial_empty_render', 'partial_csp_headers', 'scan_failed')
         or (len(tech_list) == 0 and comp != 'full')
     )
     field_map = {
@@ -874,15 +991,47 @@ def merge_missing_techs_from_cache(
     live_list = list(tech_info.get('detected_technologies_list') or [])
     has_ga4_live = bool(tech_info.get('has_ga4'))
     live_found_something = len(live_list) > 0
-    added_from_cache = 0
+    added_techs: list[str] = []
 
     for ct in cached_techs:
         if ct not in live_list:
             live_list.append(ct)
-            added_from_cache += 1
+            added_techs.append(ct)
 
-    if added_from_cache > 0:
+    if added_techs:
         tech_info['detected_technologies_list'] = live_list
+        tiers = tech_info.setdefault('tech_verification_tiers', {})
+        ev_map: dict[str, Any] = {}
+        if tech_info.get('technology_evidence_json'):
+            try:
+                parsed_ev = json.loads(tech_info['technology_evidence_json'])
+                if isinstance(parsed_ev, dict):
+                    ev_map = parsed_ev
+            except Exception:
+                ev_map = {}
+
+        for ct in added_techs:
+            tiers.setdefault(ct, 'DETECTED_IN_HTML')
+            ev_map.setdefault(
+                ct,
+                {
+                    'verification_tier': 'DETECTED_IN_HTML',
+                    'source': 'cache_merged',
+                    'evidence': 'Recovered from prior verified cache snapshot',
+                },
+            )
+            if ct not in tech_info.setdefault('confirmed_martech_platforms', []):
+                tech_info['confirmed_martech_platforms'].append(ct)
+
+        tech_info['technology_evidence_json'] = json.dumps(ev_map, ensure_ascii=False) if ev_map else None
+        tech_info['technology_evidence'] = (
+            ' | '.join(
+                f"{k} [{v.get('verification_tier', 'DETECTED_IN_HTML')}]: {v.get('evidence', '')}"
+                for k, v in sorted(ev_map.items())
+            )
+            if ev_map else tech_info.get('technology_evidence')
+        )
+
         if not tech_info.get('all_ga4_ids') and c_rec.get('all_ga4_ids'):
             tech_info['all_ga4_ids'] = c_rec['all_ga4_ids']
             tech_info['all_ga4_ids_count'] = c_rec.get('all_ga4_ids_count')
@@ -892,7 +1041,7 @@ def merge_missing_techs_from_cache(
             tech_info['detected_cms_list'] = [x.strip() for x in str(c_rec['detected_cms']).split(';') if x.strip()]
 
         tech_info['tech_scan_completeness'] = resolve_cache_merged_completeness(
-            added_from_cache,
+            len(added_techs),
             has_ga4_live,
             pw_had_timeout_or_block,
             live_found_something,
@@ -901,13 +1050,8 @@ def merge_missing_techs_from_cache(
         tech_info['technology_evidence_summary'] = build_summary_from_cached_record(
             {'detected_technologies': '; '.join(live_list), 'all_ga4_ids': tech_info.get('all_ga4_ids')}
         )
-        if not tech_info.get('technology_evidence_json'):
-            tech_info['technology_evidence_json'] = build_evidence_json_from_cached_record(
-                {'detected_technologies': '; '.join(live_list), 'all_ga4_ids': tech_info.get('all_ga4_ids')},
-                source_label='cache_merged',
-            )
 
-    return tech_info, added_from_cache > 0, added_from_cache
+    return tech_info, len(added_techs) > 0, len(added_techs)
 
 
 def sanitize_cached_phones(
@@ -990,7 +1134,7 @@ def build_safe_cache_payload(result_record: dict, prior_cached: dict | None = No
 
 def build_timeout_stub(domain_key: str, aliases: list[str]) -> dict:
     """
-    v24.5: 156-колонкова заглушка для таймауту зі статусом `sales_readiness_status = 'UNVERIFIED_SCAN_FAILED'`,
+    v24.5: Повна заглушка для таймауту зі статусом `sales_readiness_status = 'SCAN_FAILED'`,
     класом `scan_failed_timeout` та `None` (`null`) у всіх 8 числових оцінках.
     """
     aliases_str = '; '.join(aliases) if aliases else domain_key
@@ -1009,7 +1153,7 @@ def build_timeout_stub(domain_key: str, aliases: list[str]) -> dict:
         'cached_snapshot_source': 'none (run_timeout)',
         'cached_snapshot_age_days': None,
         'error_message': 'Domain processing exceeded run time budget',
-        'sales_readiness_status': 'UNVERIFIED_SCAN_FAILED',
+        'sales_readiness_status': 'SCAN_FAILED',
         'account_potential_score': None,
         'evidence_confidence_score': None,
         'sales_readiness_score': None,
@@ -1021,17 +1165,17 @@ def build_timeout_stub(domain_key: str, aliases: list[str]) -> dict:
         'contactability_level': 'unreached',
         'dm_buyer_fit_status': 'no_dm_found',
         'outreach_compliance_block': 'none',
-        'sales_readiness_verdict': 'Unverified — Scan Failed (Run Time Budget Exceeded)',
+        'sales_readiness_verdict': 'Scan Failed — Timeout (Run Time Budget Exceeded)',
         'sales_actionability_class': 'scan_failed_timeout',
         'company_category': cat,
         'category_confidence': cat_conf,
         'marketplace_platform': domain_key in KNOWN_MARKETPLACE_DOMAINS,
         'marketplace_platform_pollution_detected': False,
-        'icp_fit_tier': 'Unverified (Timeout)',
+        'icp_fit_tier': 'Unverified (scan_failed_timeout)',
         'technical_signal_strength': None,
-        'tech_scan_completeness': 'partial_timeout',
+        'tech_scan_completeness': 'scan_failed',
         'tech_rescan_needed': True,
-        'contact_quality_tier': 'Tier F (Timeout)',
+        'contact_quality_tier': 'Tier F (scan_failed_timeout)',
         'contact_quality_tier_human': 'No Contact',
         'contact_enrichment_status': 'scan_failed_timeout',
         'data_confidence_warning': 'Run time budget exceeded before domain completed (all scores set to null).',
@@ -1041,7 +1185,7 @@ def build_timeout_stub(domain_key: str, aliases: list[str]) -> dict:
         'data_source_sensitivity': 'none',
         'data_subject_can_request_deletion': True,
         'data_retention_policy_days': 365,
-        'personal_data_fields_in_record': 'none (timeout)',
+        'personal_data_fields_in_record': 'none (scan_failed_timeout)',
         'compliance_note': build_compliance_note(domain_key, '', stub_jur),
         'playwright_available': True,
         'playwright_used': False,
@@ -1080,7 +1224,7 @@ def build_timeout_stub(domain_key: str, aliases: list[str]) -> dict:
         'decision_makers_found': None,
         'decision_makers_json': None,
         'decision_maker_linkedin_url': None,
-        'company_linkedin_people_url': None,
+        'company_linkedin_people_url': build_company_linkedin_people_url(None, domain_key),
         'decision_maker_search_query': None,
         'linkedin_url': None,
         'instagram_url': None,
