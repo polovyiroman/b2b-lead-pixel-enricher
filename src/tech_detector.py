@@ -1,6 +1,8 @@
+import asyncio
 from collections import Counter
 import json
 import re
+import time
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, urlparse
 
@@ -115,6 +117,21 @@ AGENCY_CREDIT_NOISE = {
     'всі права захищено', 'все права защищены', 'cookie', 'privacy', 'terms',
 }
 
+KNOWN_AGENCY_SELF_BRANDS: Set[str] = {
+    'netpeak', 'promodo', 'inweb', 'dept', 'deptagency', 'publicis', 'groupm', 'dentsu', 'jellyfish',
+}
+
+KNOWN_GTM_AGENCY_PATTERNS: Tuple[Tuple[re.Pattern, str, str], ...] = (
+    (re.compile(r'\bnetpeak\b', re.IGNORECASE), 'netpeak', 'Netpeak Agency'),
+    (re.compile(r'\bpromodo\b', re.IGNORECASE), 'promodo', 'Promodo Agency'),
+    (re.compile(r'\binweb\b', re.IGNORECASE), 'inweb', 'Inweb Agency'),
+    (re.compile(r'(?:\bdeptagency\b|\b(?:powered|created|built)\s+by\s+dept\b|\bby\s+dept\b|\bdept\s+agency\b)', re.IGNORECASE), 'dept', 'DEPT Agency'),
+    (re.compile(r'\bpublicis\b', re.IGNORECASE), 'publicis', 'Publicis Media'),
+    (re.compile(r'\bgroupm\b', re.IGNORECASE), 'groupm', 'GroupM'),
+    (re.compile(r'\bdentsu\b', re.IGNORECASE), 'dentsu', 'Dentsu'),
+    (re.compile(r'\bjellyfish\b', re.IGNORECASE), 'jellyfish', 'Jellyfish'),
+)
+
 COOKIE_TECH_SIGNATURES: Dict[str, str] = {
     'fpid': 'Server-Side GTM (sGTM)',
     '_ga': 'Google Analytics (GA4)',
@@ -181,13 +198,25 @@ NON_MARTECH_INFRA_LABELS: Set[str] = {
     'Microsoft 365', 'Google Workspace', 'Cloudflare', 'Akamai', 'Fastly',
 }
 
-# v24.5 Жорстка 3-рівнева ієрархія доказів (+ CSP allowlist)
+# v24.5 Жорстка ієрархія доказів (+ DNS та CSP allowlist)
 EVIDENCE_TIER_RANK: Dict[str, int] = {
     'allowlisted_in_csp': 1,
+    'DETECTED_IN_DNS': 2,
     'DETECTED_IN_HTML': 2,
     'CONFIGURED_IN_GTM': 3,
     'RUNTIME_NETWORK_VERIFIED': 4,
 }
+
+CONFIRMED_EVIDENCE_TIERS: Set[str] = {
+    'RUNTIME_NETWORK_VERIFIED',
+    'CONFIGURED_IN_GTM',
+    'DETECTED_IN_HTML',
+    'DETECTED_IN_DNS',
+}
+
+_ADS_RPC_SEMAPHORE = asyncio.Semaphore(2)
+_ADS_RPC_LAST_CALL_MONO = 0.0
+_ADS_RPC_MIN_INTERVAL_SEC = 0.35
 
 
 def _extract_reg_domain_for_sgtm(page_url: str) -> str:
@@ -201,12 +230,75 @@ def _extract_reg_domain_for_sgtm(page_url: str) -> str:
     return last_two
 
 
+def append_external_tech_evidence(
+    tech_info: Dict[str, Any],
+    tech_name: str,
+    tier: str,
+    source: str,
+    evidence_detail: str,
+) -> None:
+    """
+    Гарантує відсутність «примарних» технологій: будь-яка платформа, додана з DNS
+    (`DETECTED_IN_DNS`) або PIM/CMS (`DETECTED_IN_HTML`), синхронно записується в
+    `detected_technologies_list`, `confirmed_martech_platforms`, `tech_verification_tiers`,
+    `technology_evidence_json`, `technology_evidence` та `technology_evidence_summary`.
+    """
+    if not tech_name or not isinstance(tech_info, dict):
+        return
+
+    ev_map: Dict[str, Dict[str, str]] = {}
+    raw_ev_json = tech_info.get('technology_evidence_json')
+    if raw_ev_json:
+        try:
+            parsed = json.loads(raw_ev_json) if isinstance(raw_ev_json, str) else raw_ev_json
+            if isinstance(parsed, dict):
+                ev_map = parsed
+        except Exception:
+            ev_map = {}
+
+    existing = ev_map.get(tech_name)
+    if not existing or EVIDENCE_TIER_RANK.get(tier, 0) > EVIDENCE_TIER_RANK.get(existing.get('verification_tier', ''), 0):
+        ev_map[tech_name] = {
+            'verification_tier': tier,
+            'source': source,
+            'evidence': str(evidence_detail or '')[:220],
+        }
+
+    tiers = tech_info.setdefault('tech_verification_tiers', {})
+    eff_tier = ev_map[tech_name]['verification_tier']
+    tiers[tech_name] = eff_tier
+
+    det_list = tech_info.setdefault('detected_technologies_list', [])
+    if tech_name not in det_list:
+        det_list.append(tech_name)
+        det_list.sort()
+
+    if eff_tier in CONFIRMED_EVIDENCE_TIERS and tech_name not in NON_MARTECH_INFRA_LABELS:
+        conf_list = tech_info.setdefault('confirmed_martech_platforms', [])
+        if tech_name not in conf_list:
+            conf_list.append(tech_name)
+            conf_list.sort()
+
+    tech_info['technology_evidence_json'] = json.dumps(ev_map, ensure_ascii=False) if ev_map else None
+    evidence_lines = [
+        f"{t} [{info['verification_tier']}]: {info['evidence']}"
+        for t, info in sorted(ev_map.items())
+    ]
+    summary_parts = [
+        f"{t} ({info['verification_tier']})"
+        for t, info in sorted(ev_map.items())[:8]
+    ]
+    tech_info['technology_evidence'] = ' | '.join(evidence_lines) if evidence_lines else 'No tracking signatures matched'
+    tech_info['technology_evidence_summary'] = ', '.join(summary_parts) if summary_parts else 'No tracking technologies detected'
+
+
 def analyze_xhr_fetch_tracking_signals(html_str: str, page_url: str) -> Dict[str, Any]:
     """
     v24.5 XHR/Fetch/Ping Runtime Traffic Analyzer:
     Аналізує перехоплені Playwright XHR/Fetch/Beacon запити (`pw_xhr_req`, `pw_runtime_summary`),
     виявляє server-side tracking на нестандартних першосторонніх піддоменах (`x99.domain.com/collect`),
     Cloudflare Zaraz (`/cdn-cgi/zaraz/`) та first-party проксі-шляхах (`/sgtm/collect`, `/capi/`, `/mp/collect`).
+    Інваріант: `xhr_fetch_traffic_analyzed` є True ЛИШЕ якщо `xhr_fetch_requests_inspected > 0`.
     """
     reg_dom = _extract_reg_domain_for_sgtm(page_url)
     summary: Dict[str, Any] = {}
@@ -252,7 +344,7 @@ def analyze_xhr_fetch_tracking_signals(html_str: str, page_url: str) -> Dict[str
             first_party_hits.append(ev)
 
     total_inspected = max(len(xhr_entries), int(summary.get('total_xhr_fetch_count') or 0))
-    analyzed = bool(summary.get('xhr_fetch_analyzed') or len(xhr_entries) > 0)
+    analyzed = bool(total_inspected > 0)
     return {
         'xhr_fetch_traffic_analyzed': analyzed,
         'xhr_fetch_requests_inspected': total_inspected,
@@ -460,6 +552,7 @@ def extract_shopify_pim_and_logistics_signals(html: str) -> Dict[str, Any]:
         'logistics_carriers': [],
         'accessibility_widget': None,
         'enterprise_pim_and_cms': [],
+        'enterprise_pim_evidence': {},
     }
     if not html:
         return out
@@ -489,10 +582,14 @@ def extract_shopify_pim_and_logistics_signals(html: str) -> Dict[str, Any]:
             break
 
     pim_found: Set[str] = set()
+    pim_ev: Dict[str, str] = {}
     for tech_name, sigs in ENTERPRISE_PIM_ERP_CMS_SIGNATURES.items():
-        if any(s in low for s in sigs):
+        matched = next((s for s in sigs if s in low), None)
+        if matched:
             pim_found.add(tech_name)
+            pim_ev[tech_name] = f'HTML PIM/CMS signature: {matched}'
     out['enterprise_pim_and_cms'] = sorted(pim_found)
+    out['enterprise_pim_evidence'] = pim_ev
     return out
 
 
@@ -504,11 +601,11 @@ def extract_account_scale_signals(
     tls_corporate_sans: list[str] | None = None,
 ) -> Dict[str, Any]:
     """
-    v24.5 Суворий підрахунок ринків (Крок 4 аудиту):
-    `estimated_markets_count` більше НЕ роздувається лише з мовних версій `hreflang` на одному домені
-    (`?lang=es`, `/en`, `/fr`). Ринок зараховується лише за підтвердженими локалізованими доменами/піддоменами
-    (`notino.de`, `uk.gymshark.com`), регіональними шляхами з кодом країни (`en-us`, `de-at`),
-    корпоративними TLS SAN, сестринськими доменами рекламодавця або регіональними GA4-властивостями (>=4).
+    v24.5 Суворий підрахунок ринків:
+    `estimated_markets_count` НЕ роздувається лише з мовних версій `hreflang` на одному домені.
+    Ринок зараховується за підтвердженими локалізованими доменами/піддоменами, регіональними
+    шляхами з кодом країни (`en-us`, `de-at`), корпоративними TLS SAN, сестринськими доменами
+    рекламодавця або регіональними GA4-властивостями (>=4).
     """
     reg_dom = _extract_reg_domain_for_sgtm(f'https://{canonical_domain}/') if canonical_domain else ''
     locales: Set[str] = set()
@@ -523,7 +620,10 @@ def extract_account_scale_signals(
             if not loc or loc.lower() == 'x-default':
                 continue
             locales.add(loc)
-            p = urlparse(href)
+            try:
+                p = urlparse(href)
+            except Exception:
+                continue
             h = (p.hostname or '').lower().removeprefix('www.')
             if h and reg_dom and h != reg_dom:
                 localized_hosts.add(h)
@@ -585,24 +685,12 @@ def detect_agency_credits_from_html_and_gtm(
                 continue
             return cand
 
-    if gtm_js:
-        gtm_low = gtm_js.lower()
-        known_gtm_agencies = (
-            ('netpeak', 'Netpeak Agency'),
-            ('promodo', 'Promodo Agency'),
-            ('inweb', 'Inweb Agency'),
-            ('deptagency', 'DEPT Agency'),
-            ('by dept', 'DEPT Agency'),
-            ('powered by dept', 'DEPT Agency'),
-            ('created by dept', 'DEPT Agency'),
-            ('dept agency', 'DEPT Agency'),
-            ('publicis', 'Publicis Media'),
-            ('groupm', 'GroupM'),
-            ('dentsu', 'Dentsu'),
-            ('jellyfish', 'Jellyfish'),
-        )
-        for sig, label in known_gtm_agencies:
-            if sig in gtm_low and (not b_low or sig != b_low):
+    # Не приписуємо стороннє агентство-підрядника самому агентству (фікс netpeak.ua -> Inweb Agency)
+    if gtm_js and b_low not in KNOWN_AGENCY_SELF_BRANDS:
+        for rx, sig_key, label in KNOWN_GTM_AGENCY_PATTERNS:
+            if b_low and sig_key == b_low:
+                continue
+            if rx.search(gtm_js):
                 return label
 
     return None
@@ -646,14 +734,13 @@ def detect_tech_with_evidence(
     scan_completeness: str = 'full',
 ) -> dict:
     """
-    v24.5 Technical Evidence Engine (Крок 1 P0):
-    Жорстка 3-рівнева ієрархія доказів:
-      1. `DETECTED_IN_HTML` — лише гіпотеза зі статичної розмітки;
-      2. `CONFIGURED_IN_GTM` — підтверджена конфігурація в розпакованому `gtm.js`;
-      3. `RUNTIME_NETWORK_VERIFIED` — найвищий доказ (реальні мережеві запити Playwright
-         до `/g/collect`, `connect.facebook.net`, першосторонніх `/collect` чи `/cdn-cgi/zaraz/`).
-    Також виявляє мовчазні/заблоковані консентом теги (`CONSENT_GATED_OR_SILENT`) та
-    довідно подвійні мережеві події GA4 (`page_view`, `purchase`).
+    v24.5 Technical Evidence Engine:
+    Жорстка ієрархія доказів:
+      1. `allowlisted_in_csp` — лише дозвіл у HTTP CSP (не підтверджує активний тег);
+      2. `DETECTED_IN_HTML` / `DETECTED_IN_DNS` — статична розмітка або DNS;
+      3. `CONFIGURED_IN_GTM` — підтверджена конфігурація в розпакованому `gtm.js`;
+      4. `RUNTIME_NETWORK_VERIFIED` — найвищий доказ (реальні мережеві запити Playwright
+         або Set-Cookie).
     Якщо sGTM не виявлено позитивно, `server_side_tracking_assessment = 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN'`.
     """
     html_str = html or ''
@@ -800,7 +887,6 @@ def detect_tech_with_evidence(
 
     has_cookie_banner = any(m in html_low for m in COOKIE_CONSENT_MARKERS)
 
-    # Дублювання GA4: розрізняємо статичну підозру vs доведений runtime duplicate у XHR/network
     dup_ga4_events = [
         f'{tid} ({ev} x{cnt})'
         for (tid, ev), cnt in sorted(runtime_ga4_event_counts.items())
@@ -848,7 +934,6 @@ def detect_tech_with_evidence(
         t: info['verification_tier'] for t, info in evidence_map.items()
     }
 
-    # Перевірка реального спрацювання GA4 у Playwright (Крок 1: якщо тег у коді є, а /g/collect немає -> CONSENT_GATED_OR_SILENT)
     if ga4_tier == 'RUNTIME_NETWORK_VERIFIED':
         tag_runtime_status = 'RUNTIME_NETWORK_VERIFIED'
     elif (html_ga4_ids or gtm_ga4_ids) and xhr_info['xhr_fetch_traffic_analyzed'] and not net_ga4_ids:
@@ -862,11 +947,10 @@ def detect_tech_with_evidence(
 
     confirmed_martech_platforms = sorted(
         t for t, tier in tech_verification_tiers.items()
-        if tier in ('RUNTIME_NETWORK_VERIFIED', 'CONFIGURED_IN_GTM', 'DETECTED_IN_HTML')
+        if tier in CONFIRMED_EVIDENCE_TIERS
         and t not in NON_MARTECH_INFRA_LABELS
     )
 
-    # Крок 1 P0: Ніколи не стверджуємо про відсутність sGTM — лише підтверджений sGTM або SERVER_SIDE_TRACKING_STATUS_UNKNOWN
     sgtm_tier = tech_verification_tiers.get('Server-Side GTM (sGTM)')
     if sgtm_tier == 'RUNTIME_NETWORK_VERIFIED':
         sgtm_assessment = 'RUNTIME_NETWORK_VERIFIED_SGTM'
@@ -1006,7 +1090,9 @@ async def fetch_google_ads_transparency_intel_v23_1(
     domain: str,
     etld_func: Callable[[str], tuple[str, str]],
     infra_denylist: tuple[str, ...] = (),
+    proxy_url: Optional[str] = None,
 ) -> Dict[str, Any]:
+    global _ADS_RPC_LAST_CALL_MONO
     out: Dict[str, Any] = {
         'ads_rpc_status': 'not_checked',
         'ads_active_last_30d': None,
@@ -1014,7 +1100,7 @@ async def fetch_google_ads_transparency_intel_v23_1(
         'verified_advertiser_legal_name': None,
         'advertiser_sister_domains': [],
     }
-    reg_dom, _ = etld_func(domain)
+    reg_dom, brand_root = etld_func(domain)
     target = reg_dom or domain.lower().strip()
     if not target:
         return out
@@ -1026,49 +1112,100 @@ async def fetch_google_ads_transparency_intel_v23_1(
         'Origin': 'https://adstransparency.google.com',
         'Referer': 'https://adstransparency.google.com/',
     }
-    try:
-        resp = await http_client.post(
-            rpc_url,
-            data={'f.req': json.dumps(payload)},
-            headers=headers,
-            timeout=2.4,
-        )
-        if resp.status_code == 200 and resp.text:
-            body = resp.text.lstrip(")]}'\n ")
-            data = json.loads(body)
-            suggestions = data.get('1') or []
-            if isinstance(suggestions, list) and suggestions:
-                out['ads_rpc_status'] = 'verified_active_advertiser'
-                out['ads_active_last_30d'] = True
-                raw_low = body.lower()
-                formats_found: list[str] = []
-                if 'shopping' in raw_low or 'merchant' in raw_low:
-                    formats_found.append('Shopping')
-                if 'video' in raw_low or 'youtube' in raw_low:
-                    formats_found.append('Video')
-                if 'display' in raw_low or 'image' in raw_low:
-                    formats_found.append('Display')
-                if not formats_found or 'search' in raw_low or 'text' in raw_low:
-                    formats_found.insert(0, 'Search')
-                out['active_ad_formats'] = list(dict.fromkeys(formats_found))
+    req_kwargs: Dict[str, Any] = {
+        'data': {'f.req': json.dumps(payload)},
+        'headers': headers,
+        'timeout': 3.2,
+    }
+    if proxy_url:
+        req_kwargs['proxies'] = {'http': proxy_url, 'https': proxy_url}
 
-                first_item = suggestions[0]
-                if isinstance(first_item, dict):
-                    adv_obj = first_item.get('1') or {}
-                    if isinstance(adv_obj, dict):
-                        legal_n = adv_obj.get('1')
-                        if legal_n and isinstance(legal_n, str):
-                            out['verified_advertiser_legal_name'] = legal_n.strip()
-            else:
-                out['ads_rpc_status'] = 'checked_no_active_ads'
-                out['ads_active_last_30d'] = False
-        else:
-            out['ads_rpc_status'] = f'rpc_http_{resp.status_code}'
-            out['ads_active_last_30d'] = None
-    except Exception:
-        out['ads_rpc_status'] = 'rpc_timeout_or_blocked'
-        out['ads_active_last_30d'] = None
+    async with _ADS_RPC_SEMAPHORE:
+        for attempt in range(2):
+            now_m = time.monotonic()
+            wait_s = _ADS_RPC_MIN_INTERVAL_SEC - (now_m - _ADS_RPC_LAST_CALL_MONO)
+            if wait_s > 0:
+                await asyncio.sleep(wait_s)
+            _ADS_RPC_LAST_CALL_MONO = time.monotonic()
+
+            try:
+                resp = await http_client.post(rpc_url, **req_kwargs)
+                if resp.status_code == 429 and attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                if resp.status_code == 200 and resp.text:
+                    body = resp.text.lstrip(")]}'\n ")
+                    data = json.loads(body)
+                    suggestions = data.get('1') or []
+                    raw_low = body.lower()
+                    b_check = (brand_root or '').lower().strip()
+                    has_domain_or_brand_match = (
+                        target in raw_low or (len(b_check) >= 3 and b_check in raw_low)
+                    )
+                    if isinstance(suggestions, list) and suggestions and has_domain_or_brand_match:
+                        out['ads_rpc_status'] = 'verified_active_advertiser'
+                        out['ads_active_last_30d'] = True
+                        formats_found: list[str] = []
+                        if 'search' in raw_low or 'text' in raw_low:
+                            formats_found.append('Search')
+                        if 'shopping' in raw_low or 'merchant' in raw_low:
+                            formats_found.append('Shopping')
+                        if 'video' in raw_low or 'youtube' in raw_low:
+                            formats_found.append('Video')
+                        if 'display' in raw_low or 'image' in raw_low:
+                            formats_found.append('Display')
+                        out['active_ad_formats'] = list(dict.fromkeys(formats_found))
+
+                        first_item = suggestions[0]
+                        if isinstance(first_item, dict):
+                            adv_obj = first_item.get('1') or {}
+                            if isinstance(adv_obj, dict):
+                                legal_n = adv_obj.get('1')
+                                if legal_n and isinstance(legal_n, str):
+                                    out['verified_advertiser_legal_name'] = legal_n.strip()
+                    else:
+                        out['ads_rpc_status'] = 'checked_no_active_ads'
+                        out['ads_active_last_30d'] = False
+                else:
+                    out['ads_rpc_status'] = f'rpc_http_{resp.status_code}'
+                    out['ads_active_last_30d'] = None
+                break
+            except Exception:
+                out['ads_rpc_status'] = 'rpc_timeout_or_blocked'
+                out['ads_active_last_30d'] = None
+                break
     return out
+
+
+def _collect_dept_names(raw_val: Any, target_set: Set[str]) -> None:
+    """
+    Нормалізує значення відділів із різних ATS (Workable повертає `list[str]`,
+    Greenhouse — `list[dict]`, SmartRecruiters — `dict`, Lever — `str`),
+    виключаючи подвійну серіалізацію на кшталт `"['Retail']"`.
+    """
+    if not raw_val:
+        return
+    if isinstance(raw_val, str):
+        clean = raw_val.strip()
+        if clean.startswith('[') and clean.endswith(']'):
+            try:
+                parsed = json.loads(clean.replace("'", '"'))
+                if isinstance(parsed, list):
+                    _collect_dept_names(parsed, target_set)
+                    return
+            except Exception:
+                pass
+        if clean:
+            target_set.add(clean)
+    elif isinstance(raw_val, (list, tuple, set)):
+        for item in raw_val:
+            _collect_dept_names(item, target_set)
+    elif isinstance(raw_val, dict):
+        for k in ('name', 'label', 'title', 'department'):
+            val = raw_val.get(k)
+            if val:
+                _collect_dept_names(val, target_set)
+                break
 
 
 async def fetch_public_ats_hiring_intel(
@@ -1092,7 +1229,7 @@ async def fetch_public_ats_hiring_intel(
         if ats_provider == 'Greenhouse':
             resp = await http_client.get(
                 f'https://boards-api.greenhouse.io/v1/boards/{brand_slug}/jobs',
-                timeout=2.2,
+                timeout=2.4,
             )
             if resp.status_code == 200:
                 jobs = resp.json().get('jobs') or []
@@ -1100,14 +1237,12 @@ async def fetch_public_ats_hiring_intel(
                 for j in jobs[:80]:
                     if j.get('title'):
                         titles.append(str(j['title']))
-                    for d in (j.get('departments') or []):
-                        if isinstance(d, dict) and d.get('name'):
-                            depts.add(str(d['name']).strip())
+                    _collect_dept_names(j.get('departments'), depts)
 
         elif ats_provider == 'Lever':
             resp = await http_client.get(
                 f'https://api.lever.co/v0/postings/{brand_slug}?mode=json',
-                timeout=2.2,
+                timeout=2.4,
             )
             if resp.status_code == 200:
                 jobs = resp.json() if isinstance(resp.json(), list) else []
@@ -1116,14 +1251,14 @@ async def fetch_public_ats_hiring_intel(
                     if j.get('text'):
                         titles.append(str(j['text']))
                     cats = j.get('categories') or {}
-                    if isinstance(cats, dict) and cats.get('department'):
-                        depts.add(str(cats['department']).strip())
+                    if isinstance(cats, dict):
+                        _collect_dept_names(cats.get('department'), depts)
 
         elif ats_provider == 'Workable':
             resp = await http_client.post(
                 f'https://apply.workable.com/api/v3/accounts/{brand_slug}/jobs',
                 json={'query': '', 'location': [], 'department': [], 'worktype': []},
-                timeout=2.2,
+                timeout=2.4,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -1132,13 +1267,12 @@ async def fetch_public_ats_hiring_intel(
                 for j in jobs[:80]:
                     if j.get('title'):
                         titles.append(str(j['title']))
-                    if j.get('department'):
-                        depts.add(str(j['department']).strip())
+                    _collect_dept_names(j.get('department'), depts)
 
         elif ats_provider == 'SmartRecruiters':
             resp = await http_client.get(
                 f'https://api.smartrecruiters.com/v1/companies/{brand_slug}/postings',
-                timeout=2.2,
+                timeout=2.4,
             )
             if resp.status_code == 200:
                 data = resp.json()
@@ -1147,14 +1281,26 @@ async def fetch_public_ats_hiring_intel(
                 for j in jobs[:80]:
                     if j.get('name'):
                         titles.append(str(j['name']))
-                    dept_obj = j.get('department') or {}
-                    if isinstance(dept_obj, dict) and dept_obj.get('label'):
-                        depts.add(str(dept_obj['label']).strip())
+                    _collect_dept_names(j.get('department'), depts)
+
+        elif ats_provider == 'Ashby':
+            resp = await http_client.get(
+                f'https://api.ashbyhq.com/posting-api/job-board/{brand_slug}',
+                timeout=2.4,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                jobs = data.get('jobs') or []
+                out['open_positions_total'] = len(jobs)
+                for j in jobs[:80]:
+                    if j.get('title'):
+                        titles.append(str(j['title']))
+                    _collect_dept_names(j.get('department') or j.get('team'), depts)
 
         elif ats_provider == 'Personio':
             resp = await http_client.get(
                 f'https://{brand_slug}.jobs.personio.de/xml',
-                timeout=2.2,
+                timeout=2.4,
             )
             if resp.status_code == 200 and '<position>' in resp.text:
                 xml_txt = resp.text
@@ -1164,9 +1310,7 @@ async def fetch_public_ats_hiring_intel(
                 out['open_positions_total'] = len(cleaned_t)
                 titles.extend(cleaned_t[:80])
                 for a, b in pos_depts:
-                    val = (a or b).strip()
-                    if val:
-                        depts.add(val)
+                    _collect_dept_names(a or b, depts)
     except Exception:
         pass
 
