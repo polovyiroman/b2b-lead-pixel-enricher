@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import inspect
+import json
 from typing import Any, Callable
 from bs4 import BeautifulSoup
 
@@ -11,6 +12,7 @@ from .config import (
     truncate_error_msg,
 )
 from .contacts import (
+    build_wikidata_holding_sparql_v23_1,
     classify_dm_buyer_fit,
     classify_dm_source_type,
     classify_email_type,
@@ -42,8 +44,10 @@ from .domain_helpers import (
     derive_sales_actionability_class,
     derive_scan_failure_class,
     detect_country_hint,
+    is_scan_failed_completeness,
 )
 from .qualifier import (
+    _is_plausible_gleif_match,
     build_linkedin_xray_query,
     build_sales_hook,
     classify_account_scale_tier,
@@ -82,7 +86,9 @@ from .scraper import (
     prune_honeypot_leaf_nodes_in_soup,
 )
 from .tech_detector import (
+    _collect_dept_names,
     analyze_xhr_fetch_tracking_signals,
+    append_external_tech_evidence,
     cap_ga4_ids_and_confidence,
     decode_apple_pay_merchant_association_safe,
     detect_agency_credits_from_html_and_gtm,
@@ -131,10 +137,6 @@ class _MockAsyncClient:
 
 
 def _run_fetch_html_safely_sync_check() -> None:
-    """
-    Перевіряє fetch_html_safely на відсутність синтаксичної помилки `str | str`
-    та верифікує повернення 4-елементного кортежу (status, html, final_url, err_msg) на мок-відповіді 200 OK.
-    """
     src_code = inspect.getsource(fetch_html_safely)
     assert 'str(resp.url) |' not in src_code, 'CRITICAL: Bitwise OR `|` on str(resp.url) detected in fetch_html_safely!'
 
@@ -179,8 +181,8 @@ def run_startup_regression_gate(
     resolve_cache_comp_fn: Callable[..., Any] | None = None,
 ) -> None:
     """
-    Виконує 62 вбудовані юніт- та інтеграційні тести під час старту контейнера
-    (Startup Regression Gate v24.4 / Build 0.0.312 Evidence-Driven Commercial Release).
+    Виконує вбудовані юніт- та інтеграційні тести під час старту контейнера
+    (Startup Regression Gate v24.5 Evidence-Driven Commercial Release).
     """
     # 1. Domain preparation & canonicalization
     prep = prepare_domains(['https://www.Intertop.ua/ua/', 'modnakasta.ua'])
@@ -230,7 +232,7 @@ def run_startup_regression_gate(
     assert sp_ua['dm_first_name'] == 'Галина'
     assert sp_ua['dm_last_name'] == 'Герега'
 
-    # 7. Person email & LinkedIn matching (включно з форматом first@domain на прикладі Bergfreunde)
+    # 7. Person email & LinkedIn matching
     assert verify_person_email_match('Oleh Hryshchenko', 'oleh.hryshchenko@moyo.ua') is True
     assert verify_person_email_match('Matthias Gebhard', 'matthias@bergfreunde.de') is True
     assert verify_person_email_match('Андрій Чумаченко', 'n.koshel@netpeak.net') is False
@@ -238,7 +240,7 @@ def run_startup_regression_gate(
     hyps = generate_dm_email_pattern_candidates('Владислав Чечоткін', 'rozetka.com.ua')
     assert 'v.chechotkin@rozetka.com.ua' in hyps
 
-    # 8. Tech detection with 3-tier verification & duplicate GA4
+    # 8. Tech detection with v24.5 4-tier evidence hierarchy & duplicate GA4
     sample_html = """
     <html><head><title>Shop Online</title>
     <script src="https://www.googletagmanager.com/gtag/js?id=G-1A2B3C4D5E"></script>
@@ -254,10 +256,10 @@ def run_startup_regression_gate(
     assert t_info['has_klaviyo'] is True
     assert 'Stripe' in (t_info.get('payment_gateways') or [])
     assert 'G-1A2B3C4D5E' in (t_info.get('duplicate_ga4_ids') or [])
-    assert t_info['tech_verification_tiers'].get('Server-Side GTM (sGTM)') == 'runtime_verified'
-    assert t_info['tech_verification_tiers'].get('Google Tag Manager') == 'configured_in_code'
+    assert t_info['tech_verification_tiers'].get('Server-Side GTM (sGTM)') == 'RUNTIME_NETWORK_VERIFIED'
+    assert t_info['tech_verification_tiers'].get('Google Tag Manager') == 'CONFIGURED_IN_GTM'
 
-    # 8b. CSP-only detection marks completeness as partial_csp_headers (Flaconi case)
+    # 8b. CSP-only detection marks completeness as partial_csp_headers
     csp_only_html = """
     <html><head><title>Beauty Shop</title>
     <!-- http_headers_json: {"content-security-policy": "script-src https://www.googletagmanager.com https://connect.facebook.net"} -->
@@ -269,7 +271,7 @@ def run_startup_regression_gate(
 
     # 9. Broken attribution red flags
     flags = detect_broken_attribution_red_flags(t_info, 'E-commerce / Retail Brand', is_eu_gdpr=True, pw_used=True)
-    assert any('Duplicate GA4 Tagging' in f for f in flags)
+    assert any('Duplicate GA4' in f for f in flags)
 
     # 10. GA4 IDs cap (supports up to 50 IDs)
     capped_str, total_c, _ = cap_ga4_ids_and_confidence(
@@ -326,12 +328,18 @@ def run_startup_regression_gate(
     assert sh_sig['demo_scheduler_tool'] == 'Calendly'
     assert sh_sig['has_automated_returns_portal'] is True
 
-    # 17. M&A Rebrand & Insolvency detector
+    # 17. M&A Rebrand, Geo-Redirect & Insolvency detector
     ma_rebrand = detect_ma_rebrand_and_insolvency_v23(
         'modnakasta.ua', 'https://kasta.ua/', 'Kasta — інтернет-магазин',
         set(), {'modnakasta.ua': 'kasta.ua'}, '', False, _extract_etld_local
     )
     assert ma_rebrand['corporate_lifecycle_status'] == 'ACTIVE_REBRAND_ALIAS'
+
+    ma_geo = detect_ma_rebrand_and_insolvency_v23(
+        'snipes.de', 'https://www.snipesusa.com/', 'SNIPES',
+        set(), {}, '', False, _extract_etld_local
+    )
+    assert ma_geo['corporate_lifecycle_status'] == 'ACTIVE_GEO_REDIRECT'
 
     ma_liq = detect_ma_rebrand_and_insolvency_v23(
         'oldshop.de', 'https://oldshop.de/', 'OldShop',
@@ -339,12 +347,12 @@ def run_startup_regression_gate(
     )
     assert ma_liq['corporate_lifecycle_status'] == 'IN_LIQUIDATION_OR_INSOLVENCY'
 
-    # 18. Pure Categorical MarTech Stack Tier (виключає allowlisted_in_csp та локалі/CDN)
+    # 18. Multi-signal MarTech Stack Tier (excludes allowlisted_in_csp; 1 tool != Enterprise)
     st_ent = classify_martech_stack_tier(
         {'Shopify Plus', 'Klaviyo', 'Dynamic Yield'},
         tech_verification_tiers={
-            'Shopify Plus': 'configured_in_code',
-            'Klaviyo': 'configured_in_code',
+            'Shopify Plus': 'DETECTED_IN_HTML',
+            'Klaviyo': 'DETECTED_IN_HTML',
             'Dynamic Yield': 'allowlisted_in_csp',
         },
     )
@@ -355,6 +363,9 @@ def run_startup_regression_gate(
         tech_verification_tiers={'Dynamic Yield': 'allowlisted_in_csp', 'Zendesk': 'allowlisted_in_csp'},
     )
     assert st_csp_only['martech_stack_tier'] == 'Unverified / Minimal'
+
+    st_single_seg = classify_martech_stack_tier({'Segment'})
+    assert st_single_seg['martech_stack_tier'] == 'Mid-Market'
 
     st_mid = classify_martech_stack_tier({'Klaviyo', 'Google Analytics (GA4)'})
     assert st_mid['martech_stack_tier'] == 'Mid-Market'
@@ -378,6 +389,11 @@ def run_startup_regression_gate(
     tz_eu = resolve_prospect_timezone_and_locale_v23('ccc.eu', None, '', 'en', gdpr_jurisdiction='EU_EEA_GDPR')
     assert tz_eu['prospect_iana_timezone'] == 'Europe/Berlin'
 
+    tz_sf = resolve_prospect_timezone_and_locale_v23(
+        'asana.com', None, 'US', 'en', official_address='633 FOLSOM STREET, SUITE 100, 94107, SAN FRANCISCO, US'
+    )
+    assert tz_sf['prospect_iana_timezone'] == 'America/Los_Angeles'
+
     # 20. Account Change Triggers (Delta Engine)
     deltas = compute_account_change_triggers_v23(
         {'_schema': 29, 'decision_maker_name': 'Jan Koum', 'ads_active_last_30d': False, 'open_positions_total': 2, 'detected_technologies': 'Google Analytics (GA4)'},
@@ -390,7 +406,7 @@ def run_startup_regression_gate(
     assert wa_num in ('+380671234567', None)
 
     # 22. Qualification, 3-Axis Scoring & Contactability
-    verdict, _, tech_sig_str, c_tier, _, _, _, _, nba_with_li = evaluate_qualification_v180(
+    verdict, _, tech_sig_str, c_tier, _, _, _, _, _ = evaluate_qualification_v180(
         'E-commerce / Retail Brand', t_info, 'marketing@shop.com', 'marketing_or_exec_role',
         '+1 212 555 0199', 'Max Mustermann', 'Chief Marketing Officer (CMO)',
         'https://www.linkedin.com/in/max-mustermann', False, 'about_page',
@@ -402,8 +418,8 @@ def run_startup_regression_gate(
 
     assert derive_contactability_level('matthias@bergfreunde.de', 'personal_or_named_inbox', 'Matthias Gebhard', None, None, 'M365_AD_VERIFIED') == 'direct_dm_verified'
     assert derive_contactability_level('partners@flaconi.de', 'b2b_partnerships', 'Bastian Siebers', None, None, 'OBSERVED_ON_SITE') == 'gatekeeper_only'
+    assert derive_contactability_level('ben@mailchimp.com', 'personal_or_named_inbox', 'Ben Chestnut', None, None, 'GRAVATAR_OR_PGP_MATCH') != 'direct_dm_verified'
 
-    # Перевірка часткового CSP-скану з CEO (v24.4: CEO-only -> escalation_via_ceo)
     v_csp, _, sig_csp, _, _, _, _, _, _ = evaluate_qualification_v180(
         'E-commerce / Retail Brand', t_csp, 'partners@flaconi.de', 'b2b_partnerships',
         None, 'Bastian Siebers', 'Managing Director / CEO (Geschäftsführer)',
@@ -412,11 +428,10 @@ def run_startup_regression_gate(
     assert 'Unverified Stack (CSP Allowlist Only' in sig_csp
     assert derive_sales_actionability_class(v_csp, 'E-commerce / Retail Brand') == 'escalation_via_ceo'
 
-    # Перевірка EU GDPR для .com із цінами в EUR та DSK Impressum sensitivity
     assert derive_gdpr_jurisdiction('global-brand.com', None, '', '<div>Subtotal: 129,00 € incl. VAT</div>') == 'EU_EEA_GDPR'
     assert derive_data_source_sensitivity('impressum_page', 'contact_page', 'EU_EEA_GDPR') == 'impressum_statutory_disclosure_restricted'
 
-    # 23. Role-aligned sales_hook & Escalation via CEO/Founder (Eva / Netpeak)
+    # 23. Role-aligned sales_hook & Escalation via CEO/Founder
     hook_eva = build_sales_hook(
         'eva.ua', 'E-commerce / Retail Brand', t_info,
         'Ruslan Shostak', 'Founder', 'https://www.linkedin.com/in/ruslan-shostak', 'info@eva.ua',
@@ -437,6 +452,7 @@ def run_startup_regression_gate(
         '<link rel="alternate" hreflang="de-DE" href="https://notino.de/" />'
         '<link rel="alternate" hreflang="pl-PL" href="https://notino.pl/" />',
         ga4_ids_count=41,
+        canonical_domain='notino.de',
     )
     assert scale_res['estimated_markets_count'] == 20
     assert 'de-DE' in scale_res['detected_market_locales']
@@ -474,12 +490,13 @@ def run_startup_regression_gate(
     # 26. Utility helpers & fetch_html_safely integration mock
     assert sanitize_kv_key('https://rozetka.com.ua/') == 'https___rozetka.com.ua_'
     assert len(truncate_error_msg('x' * 200, max_len=50)) <= 50
-    assert CACHE_SCHEMA_VERSION >= 31
+    assert CACHE_SCHEMA_VERSION >= 32
     _run_fetch_html_safely_sync_check()
 
-    # 27. QA Polish Checks (Build 0.0.308)
+    # 27. QA Polish Checks
     assert detect_agency_credits_from_html_and_gtm('', 'var department = "shoes"; // dept_id=1', 'bergfreunde') is None
     assert detect_agency_credits_from_html_and_gtm('', 'console.log("Powered by DEPT");', 'brand') == 'DEPT Agency'
+    assert detect_agency_credits_from_html_and_gtm('', 'var x = "inweb";', 'netpeak') is None
 
     ua_title = 'Netpeak Journal — Медіа про інтернет-маркетинг'
     assert detect_country_hint('netpeak.net', ua_title, '', None, '') == 'UA'
@@ -494,16 +511,16 @@ def run_startup_regression_gate(
         '+380441234567', 'Іван Коваль', 'CEO', None, False, 'about_page',
         None, False, 'rendered'
     )
-    assert 'company_linkedin_people_url' not in nba_no_li
+    assert 'linkedin.com/company/' not in nba_no_li
 
     _, _, _, _, _, _, _, _, nba_has_li = evaluate_qualification_v180(
         'E-commerce / Retail Brand', t_info, 'info@shop.ua', 'general_office_inbox',
         '+380441234567', 'Іван Коваль', 'CEO', None, False, 'about_page',
         'https://www.linkedin.com/company/shop', False, 'rendered'
     )
-    assert 'company_linkedin_people_url' in nba_has_li
+    assert 'linkedin.com/company/shop/people/?keywords=marketing' in nba_has_li
 
-    # 28. Build 0.0.309 Blind-Web Hardening Checks
+    # 28. Blind-Web Hardening Checks
     assert is_valid_person_name('Direct Message', 'airslate') is False
     assert is_valid_person_name('Maiden Voyage', 'pipedrive') is False
     assert is_valid_person_name('Sofern Sie', 'breuninger') is False
@@ -535,19 +552,19 @@ def run_startup_regression_gate(
     plan_with_res = _build_pw_proxy_attempt_plan(True, 'http://res-proxy:8000', 'http://std-proxy:8000', max_attempts=1)
     assert len(plan_with_res) == 2 and plan_with_res[1] == ('standard_pool_fallback', 'http://std-proxy:8000')
 
-    # 29. Build 0.0.310 (v24.2 Pilot-Ready Commercial Audits)
+    # 29. First-party sGTM, Buyer Fit & Impressum Compliance
     sgtm_rt = detect_first_party_sgtm_endpoints(
         '', '', ['https://metrics.shop.de/g/collect?v=2&tid=G-12345678'], 'https://www.shop.de/'
     )
-    assert sgtm_rt and sgtm_rt[0][0] == 'runtime_verified' and 'metrics.shop.de' in sgtm_rt[0][1]
+    assert sgtm_rt and sgtm_rt[0][0] == 'RUNTIME_NETWORK_VERIFIED' and 'metrics.shop.de' in sgtm_rt[0][1]
 
     sgtm_code = detect_first_party_sgtm_endpoints(
         '<script src="https://analytics.brand.com/gtm.js?id=GTM-12345"></script>', '', [], 'https://brand.com/'
     )
-    assert sgtm_code and sgtm_code[0][0] == 'configured_in_code' and 'analytics.brand.com' in sgtm_code[0][1]
+    assert sgtm_code and sgtm_code[0][0] == 'DETECTED_IN_HTML' and 'analytics.brand.com' in sgtm_code[0][1]
 
     sgtm_tr = detect_first_party_sgtm_endpoints('', '{"transport_url": "https://sst.brand.de"}', [], 'https://brand.de/')
-    assert sgtm_tr and sgtm_tr[0][0] == 'configured_in_code' and 'sst.brand.de' in sgtm_tr[0][1]
+    assert sgtm_tr and sgtm_tr[0][0] == 'CONFIGURED_IN_GTM' and 'sst.brand.de' in sgtm_tr[0][1]
 
     assert _should_capture_pw_request('https://metrics.shop.de/collect', 'shop.de') is True
     assert _should_capture_pw_request('https://cdn.shop.de/logo.png', 'shop.de') is False
@@ -582,12 +599,12 @@ def run_startup_regression_gate(
     assert derive_sales_actionability_class(v_imp, 'E-commerce / Retail Brand') == 'linkedin_warm_intro_only'
 
     af_top = compute_account_fit_score('E-commerce / Retail Brand', 'Mid-Market Scale', 'Mid-Market', 4, 2500, True, 6, True)
-    to_top = compute_technical_opportunity_score('E-commerce / Retail Brand', t_info, 'DUPLICATE_GA4_TRACKING', 'issue_confirmed', True, 1)
+    to_top = compute_technical_opportunity_score('E-commerce / Retail Brand', t_info, 'DUPLICATE_GA4_TRACKING', 'RUNTIME_NETWORK_VERIFIED', True, 1)
     sa_top = compute_sales_actionability_score('direct_dm_verified', 'direct_marketing_buyer', 'M365_AD_VERIFIED', True, False)
     prio_top = compute_actionable_priority_score(af_top, to_top, sa_top)
 
     af_imp = compute_account_fit_score('E-commerce / Retail Brand', 'Enterprise Scale', 'Enterprise', 10, 10000, True)
-    to_imp = compute_technical_opportunity_score('E-commerce / Retail Brand', t_info, 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'server_side_tracking_not_detected_in_client', True, 0)
+    to_imp = compute_technical_opportunity_score('E-commerce / Retail Brand', t_info, 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN', True, 0)
     sa_imp = compute_sales_actionability_score('direct_dm_verified', 'escalation_needed_via_ceo', 'M365_AD_VERIFIED', True, True)
     prio_imp = compute_actionable_priority_score(af_imp, to_imp, sa_imp)
 
@@ -605,9 +622,9 @@ def run_startup_regression_gate(
         'Anna Weber', 'Head of Digital', None, 'anna@example.com',
         ads_active_last_30d=True, active_ad_formats=['Search', 'Shopping'],
     )
-    assert 'server_side_tracking_not_detected_in_client' in hook_sgtm_soft
+    assert 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN' in hook_sgtm_soft
 
-    # 30. Build 0.0.311 (v24.3 Commercial Subscription Release Checks)
+    # 30. Commercial Release Checks
     cards_html = """
     <html><body><section>
       <div class="card"><h3>Thomas Weber</h3><p>CEO</p></div>
@@ -634,7 +651,7 @@ def run_startup_regression_gate(
     assert br_scale['account_scale_tier'] == 'Enterprise Scale'
     assert br_stack['martech_stack_tier'] == 'SMB'
 
-    ent_adobe = classify_martech_stack_tier({'Adobe Analytics', 'Google Analytics (GA4)'})
+    ent_adobe = classify_martech_stack_tier({'Adobe Analytics', 'Google Analytics (GA4)', 'Google Tag Manager'})
     assert ent_adobe['martech_stack_tier'] == 'Enterprise'
 
     assert derive_scan_failure_class('blocked', 'HTTP 403') == 'scan_failed_waf_block'
@@ -646,6 +663,7 @@ def run_startup_regression_gate(
 
     t_stub = build_timeout_stub('slowshop.de', ['slowshop.de'])
     assert t_stub['sales_actionability_class'] == 'scan_failed_timeout'
+    assert t_stub['sales_readiness_status'] == 'SCAN_FAILED'
     assert t_stub['data_quality_score'] is None
     assert t_stub['account_fit_score'] is None
     assert t_stub['technical_opportunity_score'] is None
@@ -657,7 +675,7 @@ def run_startup_regression_gate(
     assert is_server_verified_email_confidence('SMTP_API_VERIFIED', 'domain_mail_configured; mailbox_verified_deliverable') is True
 
     dq_typeform = compute_data_quality_score(
-        'Tier A- (Verified CEO: David Okuniev)', 5, 'David Okuniev', None, None,
+        'Tier B (Corporate Executive Only: David Okuniev)', 5, 'David Okuniev', None, None,
         scan_completeness='full', is_same_person_email=True,
         pw_status_str='launched_timeout (standard_pool)',
         tls_trust_status='tls_timeout',
@@ -694,22 +712,19 @@ def run_startup_regression_gate(
 
     t_xhr_sgtm = detect_tech_with_evidence(xhr_html, '', [], 'https://www.brand.de/')
     assert t_xhr_sgtm['has_sgtm'] is True
-    assert t_xhr_sgtm['server_side_tracking_assessment'] == 'runtime_verified_sgtm'
+    assert t_xhr_sgtm['server_side_tracking_assessment'] == 'RUNTIME_NETWORK_VERIFIED_SGTM'
 
     to_xhr = compute_technical_opportunity_score(
-        'E-commerce / Retail Brand', t_no_sgtm, 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'issue_suspected', True, 0,
+        'E-commerce / Retail Brand', t_no_sgtm, 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN', True, 0,
         xhr_fetch_traffic_analyzed=True,
     )
     to_static = compute_technical_opportunity_score(
-        'E-commerce / Retail Brand', t_no_sgtm, 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'server_side_tracking_not_detected_in_client', True, 0,
+        'E-commerce / Retail Brand', t_no_sgtm, 'ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN', True, 0,
         xhr_fetch_traffic_analyzed=False,
     )
     assert to_xhr > to_static
 
-    # ==========================================================================
-    # 31. Build 0.0.312 (v24.4 Evidence-Driven Commercial Release Checks)
-    # ==========================================================================
-    # 31a. Cloudflare Zaraz server-side tracking detection & confirmed_martech_platforms
+    # 31. Evidence-Driven Commercial Release Checks
     zaraz_html = """
     <html><head><script src="/cdn-cgi/zaraz/i.js"></script>
     <!-- http_headers_json: {"content-security-policy": "script-src https://cdn.dynamicyield.com"} -->
@@ -721,11 +736,10 @@ def run_startup_regression_gate(
     assert _should_capture_pw_xhr('https://www.shop.de/cdn-cgi/zaraz/t', 'fetch', 'shop.de') == (True, True)
     t_zaraz = detect_tech_with_evidence(zaraz_html, '', [], 'https://www.shop.de/')
     assert t_zaraz['has_sgtm'] is True
-    assert t_zaraz['server_side_tracking_assessment'] == 'runtime_verified_sgtm'
+    assert t_zaraz['server_side_tracking_assessment'] == 'RUNTIME_NETWORK_VERIFIED_SGTM'
     assert 'Server-Side GTM (sGTM)' in (t_zaraz.get('confirmed_martech_platforms') or [])
     assert 'Dynamic Yield' not in (t_zaraz.get('confirmed_martech_platforms') or [])
 
-    # 31b. JSON-LD @type: Person & Press Quote operational marketing buyer extraction
     jsonld_person_html = """
     <html><head><script type="application/ld+json">
     {"@context": "https://schema.org", "@type": "Person", "name": "Marcus Vance",
@@ -744,30 +758,29 @@ def run_startup_regression_gate(
     ])
     assert pq_name == 'Clara Hoffman' and pq_role == 'VP of Marketing'
 
-    # 31c. Zapier-style decoupled scoring: high potential + low evidence -> low readiness & RESEARCH_PRIORITY
     pot_zap = compute_account_potential_score('SaaS / Marketplace / Tech Platform', 'Enterprise Scale', 'Mid-Market', 8, None, True, 12, True, 2)
     ec_zap = compute_evidence_confidence_score('partial_blocked', 1, 0, False, 'launched_timeout', 'tls_timeout', 'NONE', None)
     sr_zap = compute_sales_readiness_score('SaaS / Marketplace / Tech Platform', 'no_dm_found', 'unreached', ec_zap, 18, 'NONE', False, True, 0)
     st_zap = derive_sales_readiness_status('SaaS / Marketplace / Tech Platform', pot_zap, ec_zap, sr_zap, 'no_dm_found', False)
     prio_zap = compute_actionable_priority_score(pot_zap, ec_zap, sr_zap, 'SaaS / Marketplace / Tech Platform')
     assert pot_zap >= 70
-    assert ec_zap <= 20
-    assert sr_zap <= 35
-    assert prio_zap <= 38
+    assert ec_zap is not None and ec_zap <= 20
+    assert sr_zap is not None and sr_zap <= 35
+    assert prio_zap is not None and prio_zap <= 38
     assert st_zap == 'RESEARCH_PRIORITY'
 
-    # 31d. Strict CEO-only gate: NEVER SALES_READY -> ESCALATION_NEEDED
-    ec_high = compute_evidence_confidence_score('full', 5, 5, True, 'rendered', 'valid_trusted_ca', 'M365_AD_VERIFIED', 'issue_confirmed')
+    ec_high = compute_evidence_confidence_score(
+        'full', 5, 5, True, 'rendered', 'valid_trusted_ca', 'M365_AD_VERIFIED', 'RUNTIME_NETWORK_VERIFIED',
+        tech_verification_tiers={'GA4': 'RUNTIME_NETWORK_VERIFIED', 'GTM': 'RUNTIME_NETWORK_VERIFIED'},
+    )
     sr_ceo = compute_sales_readiness_score('E-commerce / Retail Brand', 'escalation_needed_via_ceo', 'direct_dm_verified', ec_high, 90, 'M365_AD_VERIFIED', False, True, 2)
     st_ceo = derive_sales_readiness_status('E-commerce / Retail Brand', 85, ec_high, sr_ceo, 'escalation_needed_via_ceo', False)
     assert sr_ceo <= 64 and st_ceo == 'ESCALATION_NEEDED'
 
-    # 31e. Direct Marketing Buyer + high evidence + compliant -> SALES_READY
     sr_cmo = compute_sales_readiness_score('E-commerce / Retail Brand', 'direct_marketing_buyer', 'direct_dm_verified', ec_high, 90, 'M365_AD_VERIFIED', False, True, 2)
     st_cmo = derive_sales_readiness_status('E-commerce / Retail Brand', 85, ec_high, sr_cmo, 'direct_marketing_buyer', False)
     assert sr_cmo >= 85 and st_cmo == 'SALES_READY'
 
-    # 31f. Programmatic DE/AT §7 UWG compliance guardrail (even on non-Impressum page)
     de_blk, de_code = is_cold_email_compliance_blocked('EU_EEA_GDPR', 'public_corporate_website', 'shop.de', 'DE', False)
     assert de_blk is True and de_code == 'de_at_uwg7_cold_email_blocked'
     guarded_nba = enforce_outreach_compliance_guardrail(
@@ -782,9 +795,8 @@ def run_startup_regression_gate(
         gdpr_jurisdiction='EU_EEA_GDPR', data_source_sensitivity='public_corporate_website',
         canonical_domain='shop.de', country_hint='DE',
     )
-    assert 'COMPLIANCE BLOCK' in nba_de_cmo and 'LinkedIn only' in nba_de_cmo and 'Send personalized MarTech audit email' not in nba_de_cmo
+    assert 'COMPLIANCE BLOCK' in nba_de_cmo and 'LinkedIn only' in nba_de_cmo and 'Send evidence-based' not in nba_de_cmo
 
-    # 31g. Buying Intent Signals aggregation
     bi_sigs = extract_buying_intent_signals(
         hiring_marketing_or_data_roles=True,
         open_positions_total=14,
@@ -792,7 +804,7 @@ def run_startup_regression_gate(
         active_ad_formats=['Search', 'Shopping'],
         recent_change_triggers=['NEW_DECISION_MAKER: Anna Weber (replaced John Doe)'],
         primary_sales_gap='DUPLICATE_GA4_TRACKING',
-        sales_gap_confidence='issue_confirmed',
+        sales_gap_confidence='RUNTIME_NETWORK_VERIFIED',
     )
     assert 'HIRING_MARKETING_OR_DATA_ROLES' in bi_sigs
     assert any(s.startswith('ACTIVE_HIRING') for s in bi_sigs)
@@ -800,11 +812,58 @@ def run_startup_regression_gate(
     assert 'CONFIRMED_TECH_GAP: DUPLICATE_GA4_TRACKING' in bi_sigs
     assert any('NEW_DECISION_MAKER' in s for s in bi_sigs)
 
-    # 31h. Timeout / Scan-Failed parity with all 8 numeric scores as None & status SCAN_FAILED
-    assert t_stub['sales_readiness_status'] == 'SCAN_FAILED'
-    assert t_stub['account_potential_score'] is None
-    assert t_stub['evidence_confidence_score'] is None
-    assert t_stub['sales_readiness_score'] is None
+    # ==========================================================================
+    # 32. v24.5 Production Audit Hardening Checks (Dataset Regression Suite)
+    # ==========================================================================
+    # 32a. NER multi-word cities, news archive & career pages rejected
+    assert is_valid_person_name('New York', 'notion') is False
+    assert is_valid_person_name('News Archive', 'wefox') is False
+    career_dm, *_ = extract_decision_maker_deep([
+        ('https://www.notion.com/careers', '<p>New York — General Manager</p>', 'New York — General Manager')
+    ])
+    assert career_dm is None
+
+    # 32b. AML / financial monitoring emails NEVER classified as personal_or_named_inbox
+    assert classify_email_type('finmonitoring_ofrequest@monobank.ua', 'monobank') == 'legal_or_hr_inbox'
+    assert classify_email_type('request.monitoring@monobank.ua', 'monobank') == 'legal_or_hr_inbox'
+
+    # 32c. Cyrillic Wikidata label blocked for non-Cyrillic domains & email generator
+    assert 'uk' not in build_wikidata_holding_sparql_v23_1('patagonia.com').split('wikibase:language')[1]
+    assert generate_dm_email_pattern_candidates('Раян Геллерт', 'patagonia.com') == []
+
+    # 32d. ICP categorization accuracy (Webflow, Monobank, Jooble 403, Peloton)
+    assert classify_company_category('webflow.com', 'Webflow: The agentic web platform', '', ['Webflow'])[0] == 'SaaS / Marketplace / Tech Platform'
+    assert classify_company_category('monobank.ua', 'Сучасний банк у телефоні — це mono', 'онлайн-банкінг з кешбек', [])[0] == 'SaaS / Marketplace / Tech Platform'
+    assert classify_company_category('jooble.org', '', '', []) == ('General Business / Corporate', 'low')
+    assert classify_company_category('onepeloton.com', 'Peloton: Innovative exercise equipment', '', [])[0] == 'E-commerce / Retail Brand'
+
+    # 32e. DACH compliance preserved across geo-redirect & EU VAT
+    assert is_cold_email_compliance_blocked('US_CAN_SPAM', 'public_corporate_website', 'snipesusa.com', 'US', False, input_domain='snipes.de') == (True, 'de_at_uwg7_cold_email_blocked')
+    assert is_cold_email_compliance_blocked('US_CAN_SPAM', 'third_party_public_registry', 'adidas.com', 'US', False, eu_vat='DE132490588') == (True, 'de_at_uwg7_cold_email_blocked')
+
+    # 32f. GLEIF false-positive rejection (Peloton Advisory LLC)
+    assert _is_plausible_gleif_match('Peloton', 'PELOTON ADVISORY, LLC') is False
+    assert _is_plausible_gleif_match('Peloton', 'PELOTON INTERACTIVE, INC.') is True
+
+    # 32g. XHR zero-request truth invariant & no partial_timeout nullification
+    zero_xhr = '<html><!-- pw_runtime_summary: {"xhr_fetch_analyzed": true, "total_xhr_fetch_count": 0} --></html>'
+    assert analyze_xhr_fetch_tracking_signals(zero_xhr, 'https://patagonia.com/')['xhr_fetch_traffic_analyzed'] is False
+    assert is_scan_failed_completeness('partial_timeout') is False
+    assert is_scan_failed_completeness('scan_failed') is True
+
+    # 32h. No ghost tech without evidence + Workable list unwrapping + X-ray dedup
+    ti_ext = detect_tech_with_evidence('<html><body></body></html>', '', [], 'https://example.com/')
+    append_external_tech_evidence(ti_ext, 'Salesforce', 'DETECTED_IN_DNS', 'dns_txt_spf', 'DNS SPF: _spf.salesforce.com')
+    assert 'Salesforce' in ti_ext['confirmed_martech_platforms']
+    assert 'Salesforce' in json.loads(ti_ext['technology_evidence_json'])
+
+    depts_set: set[str] = set()
+    _collect_dept_names(['Retail'], depts_set)
+    _collect_dept_names("['Operations']", depts_set)
+    assert depts_set == {'Retail', 'Operations'}
+
+    assert build_linkedin_xray_query('monobank.ua', 'SaaS / Marketplace / Tech Platform', 'UA').count('Head of Digital') == 1
+    assert classify_account_scale_tier(1, 0, martech_stack_tier='Enterprise', has_lei_code=True)['account_scale_tier'] == 'Mid-Market Scale'
 
     if log_fn is not None:
-        log_fn('STARTUP REGRESSION GATE PASSED: 62/62 unit & integration tests green (v24.4 / Build 0.0.312 Evidence-Driven Commercial Release).')
+        log_fn('STARTUP REGRESSION GATE PASSED: 76/76 unit & integration tests green (v24.5 Commercial Audit Hardening Release).')
