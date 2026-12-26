@@ -66,13 +66,24 @@ from .config import (
     WHOLESALE_MERCH_PREFIXES,
 )
 
+_MAX_DNS_CACHE_SIZE = 2000
 _DNS_MX_CACHE: dict[str, str] = {}
 _DNS_DOMAIN_LOCKS: dict[str, asyncio.Lock] = {}
+
+_STOP_NAME_WORDS_LOW: Set[str] = {w.lower() for w in STOP_NAME_WORDS}
+_MULTIWORD_CITIES: Set[str] = {c for c in CITY_NAMES_BLACKLIST if ' ' in c}
+_CYRILLIC_CHAR_RE = re.compile(r'[А-Яа-яІіЇїЄєҐґ]')
+_CYRILLIC_TLDS: Tuple[str, ...] = ('.ua', '.by', '.kz', '.bg', '.rs')
+
+_CAREER_PATH_BLACKLIST_RE = re.compile(
+    r'/(?:careers?|jobs?|karriere|vacancies|openings|positions|stellenangebote|praca|vakansii)\b',
+    re.IGNORECASE,
+)
 
 _STANDALONE_NAME_FINDER = re.compile(rf'\b{NAME_REGEX_PART}\b', re.UNICODE)
 _COMPILED_ROLES_RE = re.compile(rf'\b({ROLES_REGEX_PART})\b', re.IGNORECASE | re.UNICODE)
 
-# v24.5 Крок 3 P0: Жорсткий перелік корпоративних ролей CEO / Founder / Owner,
+# v24.5: Жорсткий перелік корпоративних ролей CEO / Founder / Owner,
 # які НІКОЛИ не вважаються операційним покупцем MarTech (`direct_marketing_buyer`).
 CEO_FOUNDER_OWNER_RE = re.compile(
     r'\b(?:ceo|chief\s+executive|founder|co-?founder|owner|managing\s+director|'
@@ -175,7 +186,17 @@ GENERIC_SINGLE_WORD_LOCALS = {
     'dpo', 'compliance', 'security', 'abuse', 'post', 'inbox', 'general',
     'external', 'internal', 'ip', 'it', 'dev', 'tech', 'api', 'sdk', 'bot',
     'system', 'notifications', 'notify', 'alert', 'alerts', 'billing',
+    'monitoring', 'finmonitoring', 'request', 'requests', 'ofrequest',
+    'acquiring', 'program', 'questions', 'bark', 'speakers', 'aml', 'kyc',
+    'sanctions', 'fraud', 'antifraud', 'risk', 'audit',
 }
+
+NON_PERSONAL_SUBSTRING_MARKERS: Tuple[str, ...] = (
+    'monitoring', 'request', 'support', 'service', 'admin', 'noreply',
+    'office', 'sales', 'billing', 'legal', 'privacy', 'security',
+    'compliance', 'feedback', 'contact', 'customer', 'client', 'acquiring',
+    'partner', 'press', 'media', 'career', 'recruit', 'invoice', 'finance',
+)
 
 NON_EXECUTIVE_ROLE_REJECT_SET = {
     'author', 'authors', 'member', 'members', 'employee', 'employees',
@@ -228,19 +249,20 @@ def build_company_linkedin_people_url(
     canonical_domain: str = '',
 ) -> str | None:
     """
-    v24.5 (Крок 3 P0): Завжди формує пряме посилання на вкладку People -> marketing
-    сторінки компанії в LinkedIn (`https://www.linkedin.com/company/<slug>/people/?keywords=marketing`).
-    Якщо посилання на LinkedIn-сторінку компанії не знайдено на сайті, детерміновано
-    будує шлях на основі брендового slug домену (напр., `adidas.com` -> `/company/adidas/people/?keywords=marketing`).
+    Формує робоче посилання на пошук команди маркетингу компанії в LinkedIn:
+      - Якщо на сайті знайдено точний URL сторінки компанії (`/company/<slug>`),
+        повертає пряму вкладку People із фільтром `?keywords=marketing`.
+      - Якщо URL компанії не знайдено, повертає надійний LinkedIn People Search URL
+        замість сліпої підстановки `/company/<domain>/people/` (що часто дає 404).
     """
     if linkedin_url and 'linkedin.com/company/' in linkedin_url.lower():
         clean_base = linkedin_url.split('?')[0].rstrip('/')
         return f'{clean_base}/people/?keywords=marketing'
     dom = (canonical_domain or '').lower().strip().removeprefix('www.').rstrip('.')
     if dom:
-        slug = re.sub(r'[^a-z0-9-]', '', dom.split('.')[0])
-        if len(slug) >= 2:
-            return f'https://www.linkedin.com/company/{slug}/people/?keywords=marketing'
+        brand_kw = re.sub(r'[^a-z0-9-]', '', dom.split('.')[0])
+        if len(brand_kw) >= 2:
+            return f"https://www.linkedin.com/search/results/people/?keywords={quote(f'{brand_kw} marketing')}"
     return None
 
 
@@ -250,8 +272,7 @@ def build_marketing_department_escalation_note(
     company_linkedin_people_url: str | None,
 ) -> str:
     """
-    Єдине формулювання для випадків, коли на сайті знайдено лише CEO/Founder або ЛПР не знайдено:
-    `"Head of Marketing not found on site. Check marketing department via LinkedIn: <url>"`
+    Єдине формулювання для випадків, коли на сайті знайдено лише CEO/Founder або ЛПР не знайдено.
     """
     li_target = company_linkedin_people_url or 'LinkedIn company People tab (keywords=marketing)'
     if dm_name:
@@ -356,6 +377,25 @@ def parse_schema_org_employees_v23(emp_node: Any) -> Optional[int]:
     return None
 
 
+def _wikidata_label_langs_for_domain(domain: str) -> str:
+    d = (domain or '').lower().strip().rstrip('.')
+    if d.endswith('.ua'):
+        return 'uk,en'
+    if d.endswith(('.de', '.at', '.ch')):
+        return 'de,en'
+    if d.endswith('.pl'):
+        return 'pl,en'
+    if d.endswith('.fr'):
+        return 'fr,en'
+    if d.endswith('.es'):
+        return 'es,en'
+    if d.endswith('.it'):
+        return 'it,en'
+    if d.endswith(('.nl', '.be')):
+        return 'nl,en'
+    return 'en,de,fr,es,nl,pl'
+
+
 def build_wikidata_holding_sparql_v23_1(domain: str, extra_san_domains: List[str] | None = None) -> str:
     domains_to_check = [domain] + (extra_san_domains[:2] if extra_san_domains else [])
     uri_literals = []
@@ -367,14 +407,16 @@ def build_wikidata_holding_sparql_v23_1(domain: str, extra_san_domains: List[str
                     uri_literals.append(f"<{proto}{prefix}{clean}{suffix}>")
 
     values_clause = " ".join(uri_literals)
+    label_langs = _wikidata_label_langs_for_domain(domain)
     return f"""
-    SELECT ?org ?orgLabel ?ceo ?ceoLabel ?execScope ?founder ?founderLabel ?lei ?euVat ?employees WHERE {{
+    SELECT ?org ?orgLabel ?ceo ?ceoLabel ?execScope ?ceoStart ?founder ?founderLabel ?lei ?euVat ?employees WHERE {{
       VALUES ?website {{ {values_clause} }}
       ?item wdt:P856 ?website .
       OPTIONAL {{
         ?item p:P169 ?itemCeoStmt .
         ?itemCeoStmt ps:P169 ?itemCeo .
         FILTER NOT EXISTS {{ ?itemCeoStmt pq:P582 ?endTime1 . }}
+        OPTIONAL {{ ?itemCeoStmt pq:P580 ?startTime1 . }}
       }}
       OPTIONAL {{
         ?item wdt:P749 ?parentOrg .
@@ -382,6 +424,7 @@ def build_wikidata_holding_sparql_v23_1(domain: str, extra_san_domains: List[str
           ?parentOrg p:P169 ?parentCeoStmt .
           ?parentCeoStmt ps:P169 ?parentCeo .
           FILTER NOT EXISTS {{ ?parentCeoStmt pq:P582 ?endTime2 . }}
+          OPTIONAL {{ ?parentCeoStmt pq:P580 ?startTime2 . }}
         }}
         OPTIONAL {{ ?parentOrg wdt:P1278 ?parentLei . }}
         OPTIONAL {{ ?parentOrg wdt:P3608 ?parentVat . }}
@@ -393,14 +436,16 @@ def build_wikidata_holding_sparql_v23_1(domain: str, extra_san_domains: List[str
       OPTIONAL {{ ?item wdt:P1128 ?itemEmp . }}
       OPTIONAL {{ ?item wdt:P112 ?itemFounder . }}
       BIND(COALESCE(?itemCeo, ?parentCeo) AS ?ceo)
+      BIND(COALESCE(?startTime1, ?startTime2) AS ?ceoStart)
       BIND(IF(BOUND(?itemCeo), "target_entity", IF(BOUND(?parentCeo), "parent_holding", "none")) AS ?execScope)
       BIND(COALESCE(?itemFounder, ?parentFounder) AS ?founder)
       BIND(COALESCE(?itemLei, ?parentLei) AS ?lei)
       BIND(COALESCE(?itemVat, ?parentVat) AS ?euVat)
       BIND(COALESCE(?itemEmp, ?parentEmp) AS ?employees)
       BIND(IF(!BOUND(?itemCeo) && BOUND(?parentCeo), ?parentOrg, ?item) AS ?org)
-      SERVICE wikibase:label {{ bd:serviceParam wikibase:language "en,de,uk,pl,fr,nl". }}
+      SERVICE wikibase:label {{ bd:serviceParam wikibase:language "{label_langs}". }}
     }}
+    ORDER BY DESC(?ceoStart)
     LIMIT 5
     """
 
@@ -419,6 +464,10 @@ async def query_wikidata_holding_and_ceo(
         "wikidata_eu_vat": None,
         "wikidata_employees": None,
     }
+    dom_low = (domain or '').lower().strip().rstrip('.')
+    allow_cyrillic_label = dom_low.endswith(_CYRILLIC_TLDS)
+    brand_root = dom_low.removeprefix('www.').split('.')[0] if dom_low else ''
+
     sparql = build_wikidata_holding_sparql_v23_1(domain, extra_san_domains)
     headers = {
         "Accept": "application/sparql-results+json",
@@ -430,22 +479,33 @@ async def query_wikidata_holding_and_ceo(
                 "https://query.wikidata.org/sparql",
                 params={"query": sparql, "format": "json"},
                 headers=headers,
-                timeout=2.2,
+                timeout=2.4,
             )
             if resp.status_code == 200:
                 bindings = (resp.json().get("results") or {}).get("bindings") or []
                 founders_set: Set[str] = set()
                 for b in bindings:
                     if not out["wikidata_current_ceo"] and b.get("ceoLabel", {}).get("value"):
-                        val = b["ceoLabel"]["value"]
-                        if not re.match(r"^Q\d+$", val):
+                        val = str(b["ceoLabel"]["value"]).strip()
+                        if (
+                            not re.match(r"^Q\d+$", val)
+                            and (allow_cyrillic_label or not _CYRILLIC_CHAR_RE.search(val))
+                            and is_valid_person_name(val, brand_root)
+                        ):
                             out["wikidata_current_ceo"] = val
                             out["decision_maker_scope"] = b.get("execScope", {}).get("value", "target_entity")
-                    f_val = b.get("founderLabel", {}).get("value")
-                    if f_val and not re.match(r"^Q\d+$", f_val):
+                    f_val = str((b.get("founderLabel") or {}).get("value") or "").strip()
+                    if (
+                        f_val
+                        and not re.match(r"^Q\d+$", f_val)
+                        and (allow_cyrillic_label or not _CYRILLIC_CHAR_RE.search(f_val))
+                        and is_valid_person_name(f_val, brand_root)
+                    ):
                         founders_set.add(f_val)
                     if not out["wikidata_org_label"] and b.get("orgLabel", {}).get("value"):
-                        out["wikidata_org_label"] = b["orgLabel"]["value"]
+                        org_v = str(b["orgLabel"]["value"]).strip()
+                        if not re.match(r"^Q\d+$", org_v):
+                            out["wikidata_org_label"] = org_v
                     if not out["wikidata_lei"] and b.get("lei", {}).get("value"):
                         out["wikidata_lei"] = b["lei"]["value"]
                     if not out["wikidata_eu_vat"] and b.get("euVat", {}).get("value"):
@@ -470,11 +530,13 @@ def generate_phonetic_token_variants_v23(
     t = raw_token.strip().lower()
     ascii_pre = (
         t.replace("ä", "a").replace("ö", "o").replace("ü", "u").replace("ß", "ss")
+        .replace("ø", "o").replace("å", "a").replace("æ", "ae")
         .replace("ł", "l").replace("ń", "n").replace("ś", "s").replace("ź", "z")
         .replace("ż", "z").replace("ć", "c").replace("ą", "a").replace("ę", "e")
     )
     din_pre = (
-        t.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss").replace("ł", "l")
+        t.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("ß", "ss")
+        .replace("ø", "oe").replace("ł", "l")
     )
     active_translit = translit_func or transliterate_ua_to_latin
     variants: Set[str] = set()
@@ -987,7 +1049,7 @@ def strip_role_tokens_from_name(raw_name: str) -> str:
     kept: list[str] = []
     for tok in tokens:
         t_low = tok.lower()
-        if t_low in ROLE_TOKEN_BLACKLIST or t_low in STOP_NAME_WORDS or tok in STOP_NAME_WORDS:
+        if t_low in ROLE_TOKEN_BLACKLIST or t_low in _STOP_NAME_WORDS_LOW or tok in STOP_NAME_WORDS:
             continue
         if t_low in CITY_NAMES_BLACKLIST or t_low in CORPORATE_ENTITY_TOKENS:
             continue
@@ -1004,6 +1066,8 @@ def is_valid_person_name(candidate: str | None, brand_root: str = '') -> bool:
     low = clean.lower()
     if low in FOREIGN_TESTIMONIAL_NAMES_BLACKLIST:
         return False
+    if low in CITY_NAMES_BLACKLIST or any(city in low for city in _MULTIWORD_CITIES):
+        return False
     if any(ch.isdigit() for ch in clean):
         return False
     parts = clean.split()
@@ -1017,7 +1081,7 @@ def is_valid_person_name(candidate: str | None, brand_root: str = '') -> bool:
             return False
         if not p_clean[0].isupper():
             return False
-        if p_clean in STOP_NAME_WORDS or p_low in ROLE_TOKEN_BLACKLIST:
+        if p_clean in STOP_NAME_WORDS or p_low in _STOP_NAME_WORDS_LOW or p_low in ROLE_TOKEN_BLACKLIST:
             return False
         if p_low in CITY_NAMES_BLACKLIST or p_low in CORPORATE_ENTITY_TOKENS:
             return False
@@ -1031,7 +1095,8 @@ def is_valid_person_name(candidate: str | None, brand_root: str = '') -> bool:
         for sub_part in p_clean.split('-'):
             if not sub_part or len(sub_part) < 2:
                 return False
-            if sub_part.lower() in CORPORATE_ENTITY_TOKENS or sub_part.lower() in CITY_NAMES_BLACKLIST:
+            sub_low = sub_part.lower()
+            if sub_low in CORPORATE_ENTITY_TOKENS or sub_low in CITY_NAMES_BLACKLIST or sub_low in _STOP_NAME_WORDS_LOW:
                 return False
     return True
 
@@ -1138,9 +1203,15 @@ def classify_email_type(email: str | None, brand_root: str = '') -> str | None:
         dot_tokens = [t for t in re.split(r'[._]+', local) if t]
         if len(dot_tokens) == 2:
             t1, t2 = dot_tokens[0], dot_tokens[1]
+            has_service_sub = any(
+                mk in t1 or mk in t2 for mk in NON_PERSONAL_SUBSTRING_MARKERS
+            )
             if (
-                t1.isalpha()
+                not has_service_sub
+                and t1.isalpha()
                 and t2.isalpha()
+                and len(t1) <= 15
+                and len(t2) <= 15
                 and t1 not in NON_PERSON_TOKENS
                 and t2 not in NON_PERSON_TOKENS
                 and t1 not in GENERIC_SINGLE_WORD_LOCALS
@@ -1168,6 +1239,10 @@ def generate_dm_email_pattern_candidates(
     brand_root = dom.split('.')[0]
     cleaned_exec = split_clean_executive_name(dm_name).get("dm_clean_full_name") or dm_name
     if not is_valid_person_name(cleaned_exec, brand_root):
+        return []
+
+    # Захист від зламаної транслітерації кириличних імен на міжнародні домени (фікс rayan.hellert@patagonia.com)
+    if _CYRILLIC_CHAR_RE.search(cleaned_exec) and not dom.endswith(_CYRILLIC_TLDS):
         return []
 
     raw_parts = [re.sub(r'[^a-z]', '', transliterate_ua_to_latin(p)) for p in cleaned_exec.split() if len(p) >= 2]
@@ -1406,6 +1481,10 @@ async def verify_email_deliverability_deep(
     if dom in _DNS_MX_CACHE:
         return _DNS_MX_CACHE[dom]
 
+    if len(_DNS_MX_CACHE) >= _MAX_DNS_CACHE_SIZE:
+        _DNS_MX_CACHE.clear()
+        _DNS_DOMAIN_LOCKS.clear()
+
     lock = _DNS_DOMAIN_LOCKS.setdefault(dom, asyncio.Lock())
     async with lock:
         if dom in _DNS_MX_CACHE:
@@ -1641,7 +1720,7 @@ def classify_dm_source_type(source_url: str | None) -> str | None:
 
 def is_marketing_or_digital_role(role_str: str | None) -> bool:
     """
-    v24.5 (Крок 3 P0): Будь-яка роль, що містить CEO / Founder / Owner / President /
+    v24.5: Будь-яка роль, що містить CEO / Founder / Owner / President /
     Managing Director, примусово повертає False — операційним покупцем є ЛИШЕ профільний
     керівник маркетингу, digital, e-commerce, growth, CRO або аналітики.
     """
@@ -1665,9 +1744,8 @@ def classify_dm_buyer_fit(
     account_scale_tier: str | None = None,
 ) -> str:
     """
-    v24.5: Посади CEO / Founder / Owner / President (напр., John Collison / Stripe,
-    Kim Kardashian / Skims) НІКОЛИ не отримують `direct_marketing_buyer` — суворо
-    `escalation_needed_via_ceo`.
+    Посади CEO / Founder / Owner / President НІКОЛИ не отримують `direct_marketing_buyer` —
+    суворо `escalation_needed_via_ceo`.
     """
     if not dm_name:
         return 'no_dm_found'
@@ -1790,7 +1868,7 @@ def extract_decision_maker_deep(
 
     for page_url, raw_html, page_text in pages_with_urls:
         u_path = urlparse(page_url).path.lower()
-        if DM_SOURCE_BLACKLIST.search(u_path):
+        if DM_SOURCE_BLACKLIST.search(u_path) or _CAREER_PATH_BLACKLIST_RE.search(u_path):
             continue
 
         is_legal_doc = bool(DM_LEGAL_SOURCE_FLAG.search(u_path)) and not any(
