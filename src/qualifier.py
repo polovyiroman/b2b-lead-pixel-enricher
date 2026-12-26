@@ -57,6 +57,38 @@ ENTERPRISE_REGISTRAR_MARKERS = (
     "safenames", "com laude", "nom-iq", "brandsight"
 )
 
+KNOWN_DACH_HQ_DOMAINS: Set[str] = {
+    "adidas.com", "hugoboss.com", "wefox.com", "ottogroup.com",
+    "breuninger.com", "personio.com", "snipes.de", "snipesusa.com",
+    "zooplus.de", "flaschenpost.de", "zalando.de", "otto.de",
+    "aboutyou.de", "douglas.de", "docmorris.de", "notino.de",
+    "flaconi.de", "thomann.de", "bergfreunde.de",
+}
+
+GLEIF_FIN_ENTITY_NOISE_TOKENS: Set[str] = {
+    "advisory", "advisors", "advisor", "capital", "fund", "funds",
+    "trust", "trustee", "securities", "wealth", "investments", "investment",
+    "asset", "assets", "credit", "leasing", "pension", "reit", "realty",
+    "ventures", "venture", "mortgage", "insurance", "partners",
+}
+
+GEO_REDIRECT_SUFFIXES: Tuple[str, ...] = (
+    "usa", "us", "uk", "eu", "de", "fr", "ca", "au", "global", "intl", "store", "shop",
+)
+
+US_WEST_CITIES: Tuple[str, ...] = (
+    "san francisco", "los angeles", "ventura", "san diego", "san jose", "oakland",
+    "palo alto", "mountain view", "menlo park", "santa monica", "beverly hills",
+    "seattle", "bellevue", "portland", "bend", "las vegas", "sacramento", "irvine",
+)
+US_MOUNTAIN_CITIES: Tuple[str, ...] = (
+    "denver", "boulder", "salt lake city", "phoenix", "scottsdale", "albuquerque", "boise",
+)
+US_CENTRAL_CITIES: Tuple[str, ...] = (
+    "chicago", "austin", "dallas", "houston", "san antonio", "minneapolis",
+    "nashville", "st. louis", "kansas city", "new orleans", "milwaukee", "plano", "irving",
+)
+
 LIQUIDATION_MARKERS_RE = re.compile(
     r"\b(?:gmbh\s+i\.\s*l\.|gmbh\s+i\.\s*abw\.|in\s+liquidation|insolvenzverfahren|"
     r"w\s+likwidacji|w\s+upadłości|в\s+стані\s+припинення|в\s+процесі\s+ліквідації|"
@@ -86,7 +118,6 @@ EXACT_TLD_TO_TZ_AND_LANG: Dict[str, Tuple[str, str]] = {
 NAME_TOKEN_RE = re.compile(r"[a-zа-яіїєґäöüß]{3,}", re.IGNORECASE)
 CYRILLIC_TEXT_RE = re.compile(r"[а-яіїєґА-ЯІЇЄҐ]{3,}")
 
-# v24.5: Багатосигнальний розподіл MarTech (1 тег на кшталт Segment чи Datadog НЕ дає Enterprise — фікс Notion)
 CORE_ENTERPRISE_PLATFORMS: Set[str] = {
     "Adobe Analytics", "Salesforce", "Salesforce Marketing Cloud", "Tealium",
     "Shopify Plus", "Dynamic Yield", "Optimizely", "Braze",
@@ -108,11 +139,36 @@ MID_MARKET_STACK_TOOLS: Set[str] = {
 # v24.5 Enterprise MarTech & Account Intelligence: VIES, RDAP, Scale vs Stack
 # ==============================================================================
 
+def _is_plausible_gleif_match(query_name: str, legal_name: str) -> bool:
+    """
+    Відсікає хибні GLEIF-збіги з інвестиційними/advisory компаніями-тезками
+    (фікс onepeloton.com -> PELOTON ADVISORY, LLC).
+    """
+    q_tokens = [t for t in re.findall(r"[a-z0-9]+", (query_name or "").lower()) if len(t) >= 2]
+    l_tokens = [t for t in re.findall(r"[a-z0-9]+", (legal_name or "").lower()) if len(t) >= 2]
+    if not q_tokens or not l_tokens:
+        return False
+
+    q_set = set(q_tokens)
+    l_set = set(l_tokens)
+
+    # Перший значущий токен запиту має бути на початку юридичної назви
+    if l_tokens[0] != q_tokens[0] and not l_tokens[0].startswith(q_tokens[0]):
+        return False
+
+    # Якщо в юридичній назві є фінансово-інвестиційні маркери, яких НЕ було в запиті -> відхиляємо
+    unexpected_fin = (l_set & GLEIF_FIN_ENTITY_NOISE_TOKENS) - q_set
+    if unexpected_fin:
+        return False
+
+    return True
+
+
 async def verify_eu_entity_vies_and_gleif(
     http_session: Any,
     raw_vat: Optional[str] = None,
     candidate_legal_name: Optional[str] = None,
-    country_hint: Optional[str] = None
+    country_hint: Optional[str] = None,
 ) -> Dict[str, Any]:
     out: Dict[str, Any] = {
         "vat_valid": False,
@@ -131,7 +187,7 @@ async def verify_eu_entity_vies_and_gleif(
             try:
                 resp = await http_session.get(
                     f"https://ec.europa.eu/taxation_customs/vies/rest-api/ms/{prefix}/vat/{number}",
-                    timeout=2.0,
+                    timeout=2.2,
                 )
                 if resp.status_code == 200:
                     data = resp.json()
@@ -152,23 +208,28 @@ async def verify_eu_entity_vies_and_gleif(
     if (not out["official_legal_name"] or not out["lei_code"]) and candidate_legal_name:
         clean_query = candidate_legal_name.strip()
         if len(clean_query) >= 3:
-            gleif_url = f"https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]={quote(clean_query)}&page[size]=3"
+            gleif_url = f"https://api.gleif.org/api/v1/lei-records?filter[entity.legalName]={quote(clean_query)}&page[size]=5"
             try:
                 g_resp = await http_session.get(
                     gleif_url,
                     headers={"Accept": "application/vnd.api+json"},
-                    timeout=2.0,
+                    timeout=2.2,
                 )
                 if g_resp.status_code == 200:
                     for rec in (g_resp.json().get("data") or []):
                         attrs = rec.get("attributes") or {}
                         entity = attrs.get("entity") or {}
+                        if str(entity.get("status") or "").upper() not in ("", "ACTIVE"):
+                            continue
+                        legal_n = str((entity.get("legalName") or {}).get("name") or "").strip()
+                        if not legal_n or not _is_plausible_gleif_match(clean_query, legal_n):
+                            continue
                         hq = entity.get("headquartersAddress") or entity.get("legalAddress") or {}
                         rec_country = hq.get("country")
                         if country_hint and rec_country and rec_country.upper() != country_hint.upper():
                             continue
                         out["lei_code"] = attrs.get("lei")
-                        out["official_legal_name"] = out["official_legal_name"] or (entity.get("legalName") or {}).get("name")
+                        out["official_legal_name"] = out["official_legal_name"] or legal_n
                         out["national_register_id"] = entity.get("registeredAs")
                         if not out["official_address"] and hq:
                             parts = (hq.get("addressLines") or []) + [hq.get("postalCode") or "", hq.get("city") or "", rec_country or ""]
@@ -218,7 +279,7 @@ async def fetch_rdap_domain_maturity_v23(http_session: Any, domain: str) -> Dict
         resp = await http_session.get(
             f"https://rdap.org/domain/{clean_dom}",
             headers={"Accept": "application/rdap+json"},
-            timeout=2.0,
+            timeout=2.2,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -260,6 +321,14 @@ def detect_ma_rebrand_and_insolvency_v23(
     if any(fin_reg.endswith(b) for b in PARKING_AND_BROKER_DENYLIST) or FOR_SALE_TITLE_RE.search(title_low):
         return {"corporate_lifecycle_status": "DOMAIN_PARKED_OR_FOR_SALE", "redirected_parent_domain": fin_reg}
 
+    # Розрізняємо Geo-IP редірект (snipes.de -> snipesusa.com) від справжнього ребрендингу (modnakasta -> kasta)
+    if (
+        len(in_brand) >= 4
+        and fin_brand.startswith(in_brand)
+        and fin_brand[len(in_brand):] in GEO_REDIRECT_SUFFIXES
+    ):
+        return {"corporate_lifecycle_status": "ACTIVE_GEO_REDIRECT", "redirected_parent_domain": fin_reg}
+
     if (
         known_redirect_aliases.get(in_reg) == fin_reg
         or fin_reg in tls_corporate_sans
@@ -283,13 +352,15 @@ def classify_account_scale_tier(
     localized_domains_count: int = 0,
     has_enterprise_brand_registrar: bool = False,
     scan_completeness: str = 'full',
+    martech_stack_tier: str = '',
+    has_lei_code: bool = False,
 ) -> Dict[str, Any]:
     """
-    v24.5 Доказова класифікація масштабу бізнесу (фікс Adidas):
+    v24.5 Доказова класифікація масштабу бізнесу:
       - Використовує Wikidata headcount, enterprise-реєстратори брендів (MarkMonitor/CSC),
-        локалізовані домени/TLS SANs, каталог SKU та найм.
-      - Якщо скан частковий і жодних доказів масштабу не зібрано, повертає `'Unverified Scale'`
-        замість хибного `'SMB / Local Scale'`.
+        локалізовані домени/TLS SANs, каталог SKU, найм, LEI та Enterprise MarTech.
+      - Ніколи не маркує компанії з LEI + Enterprise MarTech як `SMB / Local Scale`
+        (фікс Adidas, Sephora, Under Armour, Zooplus, Flaschenpost).
     """
     basis: List[str] = []
     if is_marketplace:
@@ -319,6 +390,10 @@ def classify_account_scale_tier(
         basis.append(f"Active hiring ({open_positions_total} open roles)")
     if ads_active_last_30d is True:
         basis.append("Active Google Ads (30d)")
+    if has_lei_code:
+        basis.append("Verified Corporate LEI Registry Entity")
+    if martech_stack_tier == "Enterprise":
+        basis.append("Enterprise MarTech Infrastructure")
 
     if (
         is_marketplace
@@ -338,6 +413,8 @@ def classify_account_scale_tier(
         or (catalog_estimated_skus is not None and catalog_estimated_skus >= 500)
         or (open_positions_total is not None and int(open_positions_total) >= 3)
         or ads_active_last_30d is True
+        or has_lei_code
+        or martech_stack_tier == "Enterprise"
     ):
         tier = "Mid-Market Scale"
     elif scan_completeness != 'full' and not basis:
@@ -359,12 +436,9 @@ def classify_martech_stack_tier(
     tech_verification_tiers: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """
-    v24.5 Багатосигнальна оцінка MarTech-стеку (фікс Notion):
+    v24.5 Багатосигнальна оцінка MarTech-стеку:
       - `Enterprise` потребує або >=2 enterprise-інструментів, або 1 ключової enterprise-платформи
-        (`Adobe Analytics`, `Salesforce`, `Shopify Plus`, `Tealium`, `Braze`, `Optimizely` тощо)
         у поєднанні з глибиною підтвердженого стеку (>=3 інструменти або Mid-Market стек).
-      - Одиночний тег на кшталт `Segment` або `Datadog` без супровідного стеку дає `Mid-Market`,
-        а не `Enterprise`.
       - `allowlisted_in_csp` повністю ігнорується.
     """
     tiers_map = tech_verification_tiers or {}
@@ -422,7 +496,7 @@ def extract_buying_intent_signals(
     if open_positions_total is not None and int(open_positions_total) >= 5:
         signals.append(f"ACTIVE_HIRING ({int(open_positions_total)} open roles)")
     if ads_active_last_30d is True:
-        fmts = ", ".join((active_ad_formats or [])[:3]) or "Search"
+        fmts = ", ".join((active_ad_formats or [])[:3]) or "Verified Advertiser"
         signals.append(f"ACTIVE_GOOGLE_ADS_30D ({fmts})")
     if primary_sales_gap and sales_gap_confidence in ("issue_confirmed", "RUNTIME_NETWORK_VERIFIED"):
         signals.append(f"CONFIRMED_TECH_GAP: {primary_sales_gap}")
@@ -430,6 +504,31 @@ def extract_buying_intent_signals(
         if trig and trig not in signals:
             signals.append(str(trig))
     return signals[:8]
+
+
+def _resolve_us_timezone_from_address(official_address: Optional[str]) -> Optional[str]:
+    if not official_address:
+        return None
+    addr_low = official_address.lower()
+    if any(c in addr_low for c in US_WEST_CITIES):
+        return "America/Los_Angeles"
+    if any(c in addr_low for c in US_MOUNTAIN_CITIES):
+        return "America/Denver"
+    if any(c in addr_low for c in US_CENTRAL_CITIES):
+        return "America/Chicago"
+
+    m_zip = re.search(r"\b(\d{5})\b", official_address)
+    if m_zip and (", us" in addr_low or "united states" in addr_low):
+        z_first = m_zip.group(1)[0]
+        if z_first == "9":
+            return "America/Los_Angeles"
+        if z_first == "8":
+            return "America/Denver"
+        if z_first in ("5", "6", "7"):
+            return "America/Chicago"
+        if z_first in ("0", "1", "2", "3", "4"):
+            return "America/New_York"
+    return None
 
 
 def resolve_prospect_timezone_and_locale_v23(
@@ -440,6 +539,7 @@ def resolve_prospect_timezone_and_locale_v23(
     page_title: str = "",
     gdpr_jurisdiction: str = "",
     is_eu_gdpr: bool = False,
+    official_address: Optional[str] = None,
 ) -> Dict[str, str]:
     clean_dom = domain.lower().strip().rstrip(".")
     parts = clean_dom.split(".")
@@ -456,6 +556,11 @@ def resolve_prospect_timezone_and_locale_v23(
     elif tld_1 in EXACT_TLD_TO_TZ_AND_LANG:
         tz, default_lang = EXACT_TLD_TO_TZ_AND_LANG[tld_1]
         has_strict_national_tld = (default_lang != "en")
+
+    if not tz and official_address:
+        addr_tz = _resolve_us_timezone_from_address(official_address)
+        if addr_tz:
+            tz = addr_tz
 
     if not tz and e164_phone and e164_phone.startswith("+") and _PHONENUMBERS_TZ_AVAILABLE:
         try:
@@ -584,14 +689,31 @@ def is_cold_email_compliance_blocked(
     canonical_domain: str = '',
     country_hint: str = '',
     has_confirmed_legitimate_interest: bool = False,
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
 ) -> Tuple[bool, str]:
     if has_confirmed_legitimate_interest:
         return False, 'none'
     if is_impressum_cold_email_blocked(gdpr_jurisdiction, data_source_sensitivity, False):
         return True, 'eu_impressum_cold_email_blocked'
+
     dom_low = (canonical_domain or '').strip().lower()
+    in_low = (input_domain or '').strip().lower()
     cc_up = (country_hint or '').strip().upper()
-    if dom_low.endswith(('.de', '.at')) or cc_up in ('DE', 'AT'):
+    vat_up = re.sub(r'[^A-Z0-9]', '', str(eu_vat or '').upper())
+    addr_up = (official_address or '').strip().upper()
+
+    is_dach = (
+        dom_low.endswith(('.de', '.at'))
+        or in_low.endswith(('.de', '.at'))
+        or dom_low in KNOWN_DACH_HQ_DOMAINS
+        or in_low in KNOWN_DACH_HQ_DOMAINS
+        or cc_up in ('DE', 'AT')
+        or vat_up.startswith(('DE', 'AT'))
+        or addr_up.endswith((', DE', ', AT'))
+    )
+    if is_dach:
         return True, 'de_at_uwg7_cold_email_blocked'
     return False, 'none'
 
@@ -602,10 +724,20 @@ def enforce_outreach_compliance_guardrail(
     dm_name: str | None = None,
     dm_role: str | None = None,
     dm_buyer_fit_status: str = 'no_dm_found',
-    company_linkedin_people_url: str | None = None,
+    company_linkedin_people_url: str | bool | None = None,
+    has_company_li_people: bool | None = None,
 ) -> str:
     if not compliance_block_code or compliance_block_code == 'none':
         return next_best_action
+
+    # Захист зворотної сумісності: якщо передано bool (legacy) замість URL-рядка
+    li_url_str: Optional[str] = (
+        company_linkedin_people_url
+        if isinstance(company_linkedin_people_url, str) and company_linkedin_people_url.strip()
+        else None
+    )
+    if not li_url_str and (company_linkedin_people_url is True or has_company_li_people is True):
+        li_url_str = 'company_linkedin_people_url'
 
     reason_lbl = (
         'EU/DE Impressum (§7 UWG & DSK)'
@@ -613,13 +745,13 @@ def enforce_outreach_compliance_guardrail(
         else 'DE/AT §7 UWG strict opt-in law'
     )
     if dm_name and dm_buyer_fit_status == 'direct_marketing_buyer':
-        li_ref = company_linkedin_people_url or 'LinkedIn'
+        li_ref = li_url_str or 'LinkedIn'
         return (
             f'COMPLIANCE BLOCK ({reason_lbl}): Unsolicited cold email is programmatically blocked. '
             f'Connect with {dm_name} ({dm_role}) via LinkedIn only ({li_ref}) or obtain prior written opt-in.'
         )
 
-    esc_note = build_marketing_department_escalation_note(dm_name, dm_role, company_linkedin_people_url)
+    esc_note = build_marketing_department_escalation_note(dm_name, dm_role, li_url_str)
     return (
         f'COMPLIANCE BLOCK ({reason_lbl}): Unsolicited cold email is programmatically blocked. '
         f'{esc_note} (LinkedIn only — no cold email).'
@@ -639,7 +771,7 @@ def compute_account_potential_score(
     scan_completeness: str = 'full',
 ) -> Optional[int]:
     """
-    Вісь 1 (v24.5) — Account Potential Score (0–100 або None при `partial_blocked`/`partial_timeout`/`http_404`).
+    Вісь 1 (v24.5) — Account Potential Score (0–100 або None при `scan_failed` / `http_404`).
     """
     if is_scan_failed_completeness(scan_completeness):
         return None
@@ -732,9 +864,9 @@ def compute_evidence_confidence_score(
     tech_verification_tiers: Optional[Dict[str, str]] = None,
 ) -> Optional[int]:
     """
-    Вісь 2 (v24.5) — Evidence Confidence Score (0–100 або None при `partial_blocked`/`partial_timeout`/`http_404`):
+    Вісь 2 (v24.5) — Evidence Confidence Score (0–100 або None при `scan_failed` / `http_404`):
     Оцінює рівень доведеності даних за жорсткою ієрархією:
-      `RUNTIME_NETWORK_VERIFIED` > `CONFIGURED_IN_GTM` > `DETECTED_IN_HTML` > `allowlisted_in_csp`.
+      `RUNTIME_NETWORK_VERIFIED` > `CONFIGURED_IN_GTM` > `DETECTED_IN_HTML`/`DETECTED_IN_DNS` > `allowlisted_in_csp`.
     """
     if is_scan_failed_completeness(scan_completeness):
         return None
@@ -774,7 +906,7 @@ def compute_evidence_confidence_score(
     elif best_email_confidence == 'OBSERVED_ON_SITE':
         score += 9
     elif best_email_confidence == 'GRAVATAR_OR_PGP_MATCH':
-        score += 6
+        score += 4
 
     if sales_gap_confidence in ('issue_confirmed', 'RUNTIME_NETWORK_VERIFIED'):
         score += 16
@@ -840,7 +972,6 @@ def compute_technical_opportunity_score(
     if tech_info.get('has_ga4') or tech_info.get('has_gtm'):
         score += 8
 
-    # Найвищі бали ЛИШЕ за мережево доведені технічні розриви (Moat агенції)
     if primary_sales_gap == 'DUPLICATE_GA4_TRACKING':
         score += 52 if sales_gap_confidence in ('issue_confirmed', 'RUNTIME_NETWORK_VERIFIED') else 30
     elif primary_sales_gap == 'GA4_CONSENT_GATED_OR_SILENT':
@@ -848,7 +979,6 @@ def compute_technical_opportunity_score(
     elif primary_sales_gap == 'EU_CONSENT_MODE_V2_GAP':
         score += 46 if sales_gap_confidence in ('issue_confirmed', 'RUNTIME_NETWORK_VERIFIED') else 28
     elif primary_sales_gap in ('ADS_ACTIVE_NO_SERVER_SIDE_TRACKING', 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN'):
-        # Ніколи не завищуємо бал на гіпотезі про відсутність sGTM!
         score += 16 if (xhr_fetch_traffic_analyzed or tech_info.get('xhr_fetch_traffic_analyzed')) else 10
     elif primary_sales_gap:
         score += 14
@@ -873,10 +1003,12 @@ def derive_contactability_level(
 ) -> str:
     is_same_person_email = verify_person_email_match(dm_name, best_email)
     is_same_person_li = verify_person_linkedin_match(dm_name, dm_linkedin_url)
+    em_conf = (best_email_confidence or 'NONE').strip().upper()
+    is_trusted_direct_email = em_conf in ('M365_AD_VERIFIED', 'SMTP_API_VERIFIED', 'OBSERVED_ON_SITE')
 
-    if dm_name and (is_same_person_email or is_same_person_li):
+    if dm_name and (is_same_person_li or (is_same_person_email and is_trusted_direct_email)):
         return 'direct_dm_verified'
-    if best_email_confidence in ('M365_AD_VERIFIED', 'SMTP_API_VERIFIED') and best_email_type == 'personal_or_named_inbox':
+    if em_conf in ('M365_AD_VERIFIED', 'SMTP_API_VERIFIED') and best_email_type == 'personal_or_named_inbox':
         return 'direct_dm_verified'
     if best_email_type == 'marketing_or_exec_role':
         return 'role_inbox_ready'
@@ -916,10 +1048,10 @@ def compute_sales_actionability_score(
 
     if best_email_confidence in ('M365_AD_VERIFIED', 'SMTP_API_VERIFIED'):
         score += 12
-    elif best_email_confidence == 'GRAVATAR_OR_PGP_MATCH':
-        score += 5
     elif best_email_confidence == 'OBSERVED_ON_SITE':
         score += 4
+    elif best_email_confidence == 'GRAVATAR_OR_PGP_MATCH':
+        score += 3
 
     if has_company_linkedin_people_url:
         score += 8
@@ -943,9 +1075,7 @@ def compute_sales_readiness_score(
     scan_completeness: str = 'full',
 ) -> Optional[int]:
     """
-    Вісь 3 (v24.5) — Sales Readiness Score (0–100 або None при `partial_blocked`/`partial_timeout`/`http_404`):
-    Жорстко враховує наявність операційного маркетолога (`direct_marketing_buyer`), доведену проблему,
-    високу впевненість даних (`evidence_confidence_score`) та відсутність юридичного блоку.
+    Вісь 3 (v24.5) — Sales Readiness Score (0–100 або None при `scan_failed` / `http_404`).
     """
     if (
         is_scan_failed_completeness(scan_completeness)
@@ -1003,13 +1133,12 @@ def derive_sales_readiness_status(
     scan_completeness: str = 'full',
 ) -> str:
     """
-    v24.5 Суворий статус готовності:
-      - `UNVERIFIED_SCAN_FAILED` — будь-який `partial_blocked`, `partial_timeout`, `partial_empty_render`, `http_404`
-        або `None` у числових оцінках (запобігає потраплянню заблокованих сайтів у топ воронки).
-      - `SALES_READY` — лише при `sales_readiness_score >= 70`, `evidence_confidence_score >= 55`,
-        наявності операційного маркетолога (`direct_marketing_buyer`) та відсутності юридичного блоку.
-      - `ESCALATION_NEEDED` — знайдено лише CEO / Founder / Owner (`escalation_needed_via_ceo`).
-      - `RESEARCH_PRIORITY` — високий потенціал (`account_potential_score >= 55`), але потрібен пошук маркетолога.
+    v24.5 Уніфікований статус готовності:
+      - `SCAN_FAILED` — реальний провал доступу (`scan_failed`/`http_404` або `None` у скорах);
+      - `SALES_READY` — `sales_readiness_score >= 70`, `evidence_confidence_score >= 55`,
+        `direct_marketing_buyer` та відсутність юридичного блоку;
+      - `ESCALATION_NEEDED` — знайдено лише CEO / Founder / Owner;
+      - `RESEARCH_PRIORITY` — високий потенціал (`account_potential_score >= 55`), потрібен пошук маркетолога або email.
     """
     if (
         is_scan_failed_completeness(scan_completeness)
@@ -1017,7 +1146,7 @@ def derive_sales_readiness_status(
         or evidence_confidence_score is None
         or sales_readiness_score is None
     ):
-        return 'UNVERIFIED_SCAN_FAILED'
+        return 'SCAN_FAILED'
     if company_category == 'Non-Profit / Education / Institution':
         return 'DISQUALIFIED'
     if company_category == 'B2B Agency / Marketing Media':
@@ -1090,23 +1219,23 @@ def build_linkedin_xray_query(
         )
 
     if dom_low.endswith(('.de', '.at', '.ch')) or hint_up in ('DE', 'AT', 'CH'):
-        local_roles = ' OR "Marketingleiter" OR "Leiter Marketing" OR "Head of E-Commerce" OR "Head of Digital"'
+        local_roles = ' OR "Marketingleiter" OR "Leiter Marketing" OR "Head of E-Commerce"'
     elif dom_low.endswith('.fr') or hint_up == 'FR':
         local_roles = ' OR "Directeur Marketing" OR "Responsable Marketing" OR "Directeur E-commerce"'
     elif dom_low.endswith('.es') or hint_up == 'ES':
-        local_roles = ' OR "Director de Marketing" OR "Responsable de Marketing" OR "Head of Digital"'
+        local_roles = ' OR "Director de Marketing" OR "Responsable de Marketing"'
     elif dom_low.endswith('.it') or hint_up == 'IT':
         local_roles = ' OR "Direttore Marketing" OR "Responsabile Marketing" OR "Head of E-commerce"'
     elif dom_low.endswith(('.nl', '.be')) or hint_up in ('NL', 'BE'):
         local_roles = ' OR "Marketing Directeur" OR "Hoofd Marketing" OR "E-commerce Manager"'
     elif dom_low.endswith('.pl') or hint_up == 'PL':
-        local_roles = ' OR "Dyrektor Marketingu" OR "Head of E-commerce" OR "Head of Digital"'
+        local_roles = ' OR "Dyrektor Marketingu"'
     elif dom_low.endswith('.pt') or hint_up == 'PT':
-        local_roles = ' OR "Diretor de Marketing" OR "Head of Digital"'
+        local_roles = ' OR "Diretor de Marketing"'
     elif dom_low.endswith(('.se', '.no', '.dk', '.fi')) or hint_up in ('SE', 'NO', 'DK', 'FI'):
-        local_roles = ' OR "Marknadschef" OR "Markedssjef" OR "Head of Digital"'
+        local_roles = ' OR "Marknadschef" OR "Markedssjef"'
     elif dom_low.endswith('.ua') or hint_up == 'UA':
-        local_roles = ' OR "Директор з маркетингу" OR "Керівник відділу маркетингу" OR "Head of Digital"'
+        local_roles = ' OR "Директор з маркетингу" OR "Керівник відділу маркетингу"'
     else:
         local_roles = ''
 
@@ -1145,7 +1274,7 @@ def compute_data_quality_score(
 
     if is_same_person_email and server_verified:
         score += 55
-    elif is_same_person_email:
+    elif is_same_person_email and best_email_confidence != 'GRAVATAR_OR_PGP_MATCH':
         score += 42
     elif 'Tier A-' in t_str or 'Agency Tier A' in t_str:
         score += 38
@@ -1229,11 +1358,10 @@ def build_sales_hook(
 ) -> Optional[str]:
     """
     v24.5 Evidence-Driven Sales Hook:
-      - При `partial_blocked`/`partial_timeout`/`http_404` повертає `None` (жодних вигаданих хуків!).
-      - Ніколи не звертається до CEO/Founder (John Collison / Kim Kardashian) як до покупця MarTech —
-        чітко вказує на відділ маркетингу та `company_linkedin_people_url`.
-      - Ніколи не звинувачує клієнта у відсутності sGTM (`SERVER_SIDE_TRACKING_STATUS_UNKNOWN`).
-      - Підсвічує мережево доведені проблеми (`RUNTIME_NETWORK_VERIFIED` duplicate GA4 events / `CONSENT_GATED_OR_SILENT`).
+      - При `scan_failed` повертає `None` (жодних вигаданих хуків).
+      - Ніколи не звертається до CEO/Founder як до покупця MarTech — вказує на відділ маркетингу.
+      - Ніколи не стверджує про відсутність sGTM (`SERVER_SIDE_TRACKING_STATUS_UNKNOWN`).
+      - Підсвічує мережево доведені проблеми (`RUNTIME_NETWORK_VERIFIED` duplicate GA4 / `CONSENT_GATED_OR_SILENT`).
     """
     scan_comp = str(tech_info.get('tech_scan_completeness') or 'full')
     if is_scan_failed_completeness(scan_comp):
@@ -1289,6 +1417,8 @@ def build_sales_hook(
 
     if buyer_fit == 'direct_marketing_buyer' and dm_name:
         dm_intro = f'{dm_name} ({dm_role})'
+    elif dm_name and buyer_fit == 'escalation_needed_via_ceo':
+        dm_intro = f'Head of Marketing / Head of Digital (escalation via listed {dm_role or "Executive"}: {dm_name}; team: {li_people})'
     else:
         dm_intro = f'Head of Marketing / Head of Digital (check marketing team: {li_people})'
 
@@ -1303,7 +1433,6 @@ def build_sales_hook(
             f"Discovery Note: \"Verify marketing team ownership via LinkedIn before pitching tracking optimization.\""
         )
 
-    # 1. Найсильніший доказ: RUNTIME_NETWORK_VERIFIED подвійне спрацювання подій у GA4
     if dup_ga4_ids and dup_runtime_confirmed:
         dup_id = dup_ga4_ids[0]
         ev_str = f" ({', '.join(dup_ga4_events[:2])})" if dup_ga4_events else ""
@@ -1347,13 +1476,12 @@ def build_sales_hook(
             f"how is your team currently standardizing {gap_angle}?\""
         )
 
-    # Крок 1 P0: НІКОЛИ не стверджуємо про відсутність sGTM — використовуємо SERVER_SIDE_TRACKING_STATUS_UNKNOWN
     if ads_active_last_30d is True and not has_sgtm:
-        formats_str = ', '.join(active_ad_formats) if active_ad_formats else 'Search & Display'
+        formats_str = ', '.join(active_ad_formats) if active_ad_formats else 'Google Ads'
         return (
             f"{brand} ({company_category}{cms_str}) — Target: {dm_intro}{li_badge}. "
             f"Stack: {stack_str} [Active Ads Verified: {formats_str}; SERVER_SIDE_TRACKING_STATUS_UNKNOWN]. "
-            f"Opening Hook: \"Saw {brand} is actively running {formats_str} campaigns in Google Ads Transparency — "
+            f"Opening Hook: \"Saw {brand} is an active advertiser in Google Ads Transparency ({formats_str}) — "
             f"how is your team currently validating attribution and server-side conversion match quality (API / sGTM / Workers)?\""
         )
 
@@ -1433,6 +1561,10 @@ def evaluate_qualification_v180(
     company_linkedin_people_url: str | None = None,
     canonical_domain: str = '',
     country_hint: str = '',
+    input_domain: str = '',
+    eu_vat: str | None = None,
+    official_address: str | None = None,
+    best_email_confidence: str = 'OBSERVED_ON_SITE',
 ) -> tuple[str, str, str, str, str, str, str, str, str]:
     detected_list = tech_info.get('detected_technologies_list', [])
     ad_tags = []
@@ -1491,6 +1623,9 @@ def evaluate_qualification_v180(
         canonical_domain=canonical_domain,
         country_hint=country_hint,
         has_confirmed_legitimate_interest=has_confirmed_legitimate_interest,
+        input_domain=input_domain,
+        eu_vat=eu_vat,
+        official_address=official_address,
     )
 
     resolved_li_people = company_linkedin_people_url or build_company_linkedin_people_url(linkedin_url, canonical_domain)
@@ -1534,6 +1669,8 @@ def evaluate_qualification_v180(
     is_same_person_email = verify_person_email_match(dm_name, best_email)
     is_same_person_li = verify_person_linkedin_match(dm_name, dm_linkedin_url)
     dm_is_direct_mkt_buyer = (buyer_fit == 'direct_marketing_buyer')
+    is_gravatar_only = ((best_email_confidence or '').upper() == 'GRAVATAR_OR_PGP_MATCH')
+    dm_src_origin = 'via Wikidata registry' if (dm_source_type or '') == 'wikidata_sparql' else 'on site'
 
     source_extra_note = ''
     if compliance_blocked:
@@ -1557,7 +1694,7 @@ def evaluate_qualification_v180(
             contact_quality = f'Agency Tier C ({best_email or "General Channel"} — Route to Partner Pipeline)'
             enrichment_status = 'agency_partner_channel'
             confidence_warning = source_extra_note.strip() or 'None'
-    elif dm_name and is_same_person_email and dm_is_direct_mkt_buyer:
+    elif dm_name and is_same_person_email and dm_is_direct_mkt_buyer and not is_gravatar_only:
         contact_quality = f'Tier A (Verified Marketing Buyer: {dm_name}, {dm_role} + Matching Direct Email)'
         enrichment_status = 'verified_marketing_buyer_and_matching_email'
         confidence_warning = source_extra_note.strip() or 'None'
@@ -1565,17 +1702,26 @@ def evaluate_qualification_v180(
         contact_quality = f'Tier A- (Marketing Buyer {dm_name}, {dm_role} + LinkedIn Verified)'
         enrichment_status = 'decision_maker_linkedin_verified_paired_with_site_contact'
         confidence_warning = f'Note: Marketing buyer LinkedIn slug verified.{source_extra_note}'
-    elif dm_name and not dm_is_direct_mkt_buyer:
-        contact_quality = f'Tier B (Corporate Executive Only: {dm_name}, {dm_role} — Head of Marketing Not Found)'
-        enrichment_status = 'escalation_needed_via_ceo'
-        confidence_warning = (
-            f'Note: {dm_name} ({dm_role}) is CEO/Founder/Owner level, not operational marketing buyer. '
-            f'Check marketing department via LinkedIn: {resolved_li_people or "LinkedIn People tab"}.{source_extra_note}'
-        )
-    elif dm_name and best_email_type == 'marketing_or_exec_role':
+    elif dm_name and dm_is_direct_mkt_buyer and best_email_type == 'marketing_or_exec_role':
         contact_quality = f'Tier A- (Marketing Buyer Found: {dm_name} + Marketing Role Inbox: {best_email})'
         enrichment_status = 'decision_maker_found_plus_marketing_role_inbox'
         confidence_warning = source_extra_note.strip() or 'None'
+    elif dm_name and dm_is_direct_mkt_buyer:
+        contact_quality = f'Tier B+ (Marketing Buyer Identified {dm_src_origin}: {dm_name}, {dm_role} — Verify Direct Email / LinkedIn)'
+        enrichment_status = 'marketing_buyer_identified_needs_verified_email'
+        grav_note = ' Gravatar/PGP profile match only — SMTP deliverability unverified.' if is_gravatar_only else ''
+        confidence_warning = (
+            f'Note: Operational marketing buyer {dm_name} ({dm_role}) identified {dm_src_origin}; '
+            f'verify direct email or reach out via LinkedIn.{grav_note}{source_extra_note}'
+        )
+    elif dm_name and not dm_is_direct_mkt_buyer:
+        contact_quality = f'Tier B (Corporate Executive Only: {dm_name}, {dm_role} — Head of Marketing Not Found)'
+        enrichment_status = 'escalation_needed_via_ceo'
+        grav_note = ' Profile-matched email is unverified via SMTP.' if is_gravatar_only else ''
+        confidence_warning = (
+            f'Note: {dm_name} ({dm_role}) identified {dm_src_origin} is CEO/Founder/Owner level, not operational marketing buyer. '
+            f'Check marketing department via LinkedIn: {resolved_li_people or "LinkedIn People tab"}.{grav_note}{source_extra_note}'
+        )
     elif best_email_type in ('personal_or_named_inbox', 'marketing_or_exec_role'):
         contact_quality = f'Tier B+ (Direct / Named Role Inbox: {best_email_type}, Full Name Unlisted)'
         enrichment_status = 'named_or_role_email_found_needs_title_match'
@@ -1607,7 +1753,7 @@ def evaluate_qualification_v180(
             confidence_warning = 'Warning: External third-party brand emails filtered out; check marketing department via LinkedIn.'
         elif pw_blocked_by_waf:
             enrichment_status = 'playwright_blocked_by_waf_needs_residential_proxy'
-            confidence_warning = f'Warning: Browser scan blocked by WAF ({pw_status_str}); scores nullified.'
+            confidence_warning = f'Warning: Browser scan blocked by WAF ({pw_status_str}).'
         else:
             enrichment_status = 'no_public_contacts_found'
             confidence_warning = 'Warning: Zero public contacts on site; check marketing department via LinkedIn.'
@@ -1618,7 +1764,7 @@ def evaluate_qualification_v180(
         readiness_verdict = 'Disqualified (Non-Target Institutional / NGO Segment)'
     elif is_agency:
         readiness_verdict = 'Partner Pipeline Only (Agency / Media Segment)'
-    elif not all_signals and not best_email and not primary_phone:
+    elif not all_signals and not best_email and not primary_phone and not dm_name:
         readiness_verdict = 'Unverified (No Tech Signals & No Public Contacts Observed — Needs Manual Review)'
     elif compliance_blocked:
         if dm_name and dm_is_direct_mkt_buyer:
@@ -1627,8 +1773,10 @@ def evaluate_qualification_v180(
             readiness_verdict = 'LinkedIn / Warm-Intro Only (Cold Email Restricted under §7 UWG)'
     elif dm_name and is_same_person_li and dm_is_direct_mkt_buyer:
         readiness_verdict = f'Sales-Ready via LinkedIn Outbound ({dm_name}, {dm_role} Verified)'
-    elif dm_name and is_same_person_email and dm_is_direct_mkt_buyer:
+    elif dm_name and is_same_person_email and dm_is_direct_mkt_buyer and not is_gravatar_only:
         readiness_verdict = f'Sales-Ready Tier 1 (Verified Marketing Buyer: {dm_name}, {dm_role} + Matching Direct Email)'
+    elif dm_name and dm_is_direct_mkt_buyer:
+        readiness_verdict = f'Research Priority — Marketing Buyer Identified ({dm_name}, {dm_role}; Verify Email / LinkedIn)'
     elif dm_name and not dm_is_direct_mkt_buyer:
         readiness_verdict = f'Escalation-Needed (Only {dm_role or "CEO/Founder"} {dm_name} Found — Locate Head of Marketing via LinkedIn)'
     elif best_email_type == 'marketing_or_exec_role' and all_signals and scan_comp != 'partial_csp_headers':
@@ -1659,7 +1807,6 @@ def evaluate_qualification_v180(
     else:
         opportunity = 'Verify runtime tracking behavior in browser before proposing analytics optimization'
 
-    # Крок 3 P0: Явна інструкція перевірки відділу маркетингу через LinkedIn, якщо знайдено лише CEO або немає маркетолога
     if is_scan_failed_completeness(scan_comp):
         next_action = (
             f'Scan failed ({scan_comp}) — retry with residential proxy. '
@@ -1669,7 +1816,7 @@ def evaluate_qualification_v180(
         next_action = 'Exclude from commercial B2B cold outreach'
     elif is_agency:
         next_action = f"Route to Agency Partnership pipeline via {best_email or resolved_li_people or 'LinkedIn'}"
-    elif dm_name and dm_is_direct_mkt_buyer and is_same_person_email:
+    elif dm_name and dm_is_direct_mkt_buyer and is_same_person_email and not is_gravatar_only:
         next_action = f"Send evidence-based MarTech audit note to {dm_name} ({dm_role}) at {best_email}"
     elif dm_name and dm_is_direct_mkt_buyer and is_same_person_li:
         next_action = f"Message {dm_name} ({dm_role}) on LinkedIn at {dm_linkedin_url}"
@@ -1781,10 +1928,12 @@ def build_manual_seed_record(
         'tech_scan_completeness': 'full'
     }
 
-    c_hint = detect_country_hint(canonical_domain, '', '', primary_phone, '')
-    jur_str = derive_gdpr_jurisdiction(canonical_domain, primary_phone, c_hint, '')
+    c_hint = detect_country_hint(canonical_domain, '', '', primary_phone, '', input_domain=domain_key)
+    jur_str = derive_gdpr_jurisdiction(canonical_domain, primary_phone, c_hint, '', input_domain=domain_key)
     data_sens = derive_data_source_sensitivity(dm_src_type, seed.get('email_source_type', 'contact_page'), jur_str)
-    comp_blk, comp_code = is_cold_email_compliance_blocked(jur_str, data_sens, canonical_domain, c_hint, False)
+    comp_blk, comp_code = is_cold_email_compliance_blocked(
+        jur_str, data_sens, canonical_domain, c_hint, False, input_domain=domain_key
+    )
     company_li_people_url = build_company_linkedin_people_url(li_url, canonical_domain)
 
     (
@@ -1819,6 +1968,7 @@ def build_manual_seed_record(
         company_linkedin_people_url=company_li_people_url,
         canonical_domain=canonical_domain,
         country_hint=c_hint,
+        input_domain=domain_key,
     )
 
     sales_hook = build_sales_hook(
@@ -1875,8 +2025,10 @@ def build_manual_seed_record(
         email_deliverability_check=deliv_str,
     )
 
-    scale_tier_info = classify_account_scale_tier(1, 0, None, None, None, is_marketplace=is_mp)
     stack_tier_info = classify_martech_stack_tier(seed_tech_set)
+    scale_tier_info = classify_account_scale_tier(
+        1, 0, None, None, None, is_marketplace=is_mp, martech_stack_tier=stack_tier_info['martech_stack_tier']
+    )
     contact_lvl = derive_contactability_level(
         best_email,
         best_email_type,
@@ -1959,13 +2111,14 @@ def build_manual_seed_record(
         'gdpr_eu_domain': is_eu_gdpr,
         'gdpr_jurisdiction': jur_str,
         'legal_basis_for_processing': derive_legal_basis_for_processing(
-            canonical_domain, c_hint, bool(best_email or dm_name or primary_phone), gdpr_jurisdiction=jur_str
+            canonical_domain, c_hint, bool(best_email or dm_name or primary_phone),
+            gdpr_jurisdiction=jur_str, input_domain=domain_key,
         ),
         'data_source_sensitivity': data_sens,
         'data_subject_can_request_deletion': True,
         'data_retention_policy_days': 365,
         'personal_data_fields_in_record': derive_pii_fields(best_email, best_email_type, dm_name, primary_phone, seed.get('decision_maker_linkedin_url')),
-        'compliance_note': build_compliance_note(canonical_domain, c_hint, gdpr_jurisdiction=jur_str),
+        'compliance_note': build_compliance_note(canonical_domain, c_hint, gdpr_jurisdiction=jur_str, input_domain=domain_key),
         'playwright_available': playwright_available,
         'playwright_used': False,
         'playwright_status': 'not_attempted_manual_seed',
@@ -2004,7 +2157,7 @@ def build_manual_seed_record(
         'decision_makers_json': dms_json_str,
         'decision_maker_linkedin_url': seed.get('decision_maker_linkedin_url'),
         'company_linkedin_people_url': company_li_people_url,
-        'decision_maker_search_query': build_linkedin_xray_query(canonical_domain, cat),
+        'decision_maker_search_query': build_linkedin_xray_query(canonical_domain, cat, c_hint),
         'linkedin_url': li_url,
         'instagram_url': seed.get('instagram_url'),
         'facebook_url': seed.get('facebook_url'),
