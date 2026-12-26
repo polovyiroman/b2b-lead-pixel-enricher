@@ -54,8 +54,10 @@ from .contacts import (
 _PW_LOCK = asyncio.Lock()
 _PW_RUNTIME: Any = None
 _PW_BROWSER: Any = None
-_PW_SEMAPHORE = asyncio.Semaphore(2)
+_PW_SEMAPHORE = asyncio.Semaphore(1)
 _ESCALATION_PROXY_CFG: Any = None
+_PW_PAGES_SERVED = 0
+_PW_MAX_PAGES_BEFORE_RECYCLE = 8
 
 CF_HREF_RE = re.compile(r'/cdn-cgi/l/email-protection#([a-fA-F0-9]{4,})', re.IGNORECASE)
 CF_DATA_RE = re.compile(r'data-cfemail=["\']([a-fA-F0-9]{4,})["\']', re.IGNORECASE)
@@ -271,10 +273,7 @@ def prepare_domains(raw_domains: list[str] | Any) -> list[tuple[str, str, list[s
         raw = item.strip()
         if not raw:
             continue
-        if '://' not in raw:
-            raw_url = f'https://{raw}'
-        else:
-            raw_url = raw
+        raw_url = f'https://{raw}' if '://' not in raw else raw
         parsed = urlparse(raw_url)
         host = (parsed.hostname or '').lower().strip().rstrip('.')
         if host.startswith('www.'):
@@ -291,10 +290,7 @@ def prepare_domains(raw_domains: list[str] | Any) -> list[tuple[str, str, list[s
         if canonical not in grouped[canonical]:
             grouped[canonical].append(canonical)
 
-    out: list[tuple[str, str, list[str]]] = []
-    for canonical in order:
-        out.append((canonical, f'https://{canonical}/', grouped[canonical]))
-    return out
+    return [(canonical, f'https://{canonical}/', grouped[canonical]) for canonical in order]
 
 
 def is_checkout_redirect_url(url: str | None) -> bool:
@@ -842,7 +838,6 @@ async def fetch_store_and_well_known_bundle(
                         sub_locs = SITEMAP_LOC_RE.findall(sub_r.text[:500_000])
                         if sub_locs:
                             return len(sub_locs) * max(1, len(product_sitemaps))
-                # Усуває false-positive SKU на SaaS-лендингах (/product/crm -> 3 SKU на monday.com)
                 product_urls = [
                     u for u in locs
                     if any(tok in u.lower() for tok in ('/products/', '/p/', '/item/', '/dp/', '/shop/'))
@@ -941,10 +936,6 @@ def _parse_tls_cert_payload(
 
 
 async def extract_tls_x509_der_intel(domain: str, timeout: float = 3.0) -> Dict[str, Any]:
-    """
-    Повністю асинхронна інспекція TLS X.509 через `asyncio.open_connection` без
-    блокування пулу потоків (усуває 66.7% `tls_timeout` на 1-vCPU контейнерах).
-    """
     fallback: Dict[str, Any] = {
         'tls_trust_status': 'tls_timeout',
         'organization_name': None,
@@ -1016,17 +1007,17 @@ async def fetch_waf_bypass_or_wayback_legal(
 
 
 # ==============================================================================
-# Playwright Shared Browser Pool & v24.5 XHR/Fetch + GA4 Hit-Seq Capture Engine
+# Playwright Low-Memory Browser Pool (1024MB-Safe) & XHR/Fetch Capture Engine
 # ==============================================================================
 
 def is_playwright_available() -> bool:
     return _PLAYWRIGHT_AVAILABLE
 
 
-def configure_pw(escalation_proxy: Any = None, max_concurrent: int = 2) -> None:
+def configure_pw(escalation_proxy: Any = None, max_concurrent: int = 1) -> None:
     global _ESCALATION_PROXY_CFG, _PW_SEMAPHORE
     _ESCALATION_PROXY_CFG = escalation_proxy
-    cap = max(1, min(6, int(max_concurrent or 2)))
+    cap = max(1, min(4, int(max_concurrent or 1)))
     _PW_SEMAPHORE = asyncio.Semaphore(cap)
 
 
@@ -1034,17 +1025,40 @@ def pw_locale_for_region(region: str | None) -> str:
     return REGION_TO_PW_LOCALE.get((region or 'US').upper().strip(), 'en-US')
 
 
-async def _ensure_shared_playwright_browser() -> Any:
-    global _PW_RUNTIME, _PW_BROWSER
+async def _close_browser_unlocked() -> None:
+    global _PW_RUNTIME, _PW_BROWSER, _PW_PAGES_SERVED
+    if _PW_BROWSER is not None:
+        try:
+            await _PW_BROWSER.close()
+        except Exception:
+            pass
+        _PW_BROWSER = None
+    if _PW_RUNTIME is not None:
+        try:
+            await _PW_RUNTIME.stop()
+        except Exception:
+            pass
+        _PW_RUNTIME = None
+    _PW_PAGES_SERVED = 0
+
+
+async def _ensure_shared_playwright_browser(force_recycle: bool = False) -> Any:
+    global _PW_RUNTIME, _PW_BROWSER, _PW_PAGES_SERVED
     async with _PW_LOCK:
+        if force_recycle or _PW_PAGES_SERVED >= _PW_MAX_PAGES_BEFORE_RECYCLE:
+            await _close_browser_unlocked()
+
         if _PW_BROWSER is not None:
             try:
                 if _PW_BROWSER.is_connected():
                     return _PW_BROWSER
             except Exception:
                 pass
+            await _close_browser_unlocked()
+
         if not _PLAYWRIGHT_AVAILABLE or async_playwright is None:
             return None
+
         _PW_RUNTIME = await async_playwright().start()
         _PW_BROWSER = await _PW_RUNTIME.chromium.launch(
             headless=True,
@@ -1054,31 +1068,23 @@ async def _ensure_shared_playwright_browser() -> Any:
                 '--disable-dev-shm-usage',
                 '--disable-blink-features=AutomationControlled',
                 '--disable-gpu',
+                '--disable-software-rasterizer',
                 '--disable-extensions',
                 '--disable-background-networking',
                 '--disable-default-apps',
+                '--disable-sync',
                 '--no-first-run',
                 '--mute-audio',
+                '--js-flags=--max-old-space-size=256',
             ],
         )
+        _PW_PAGES_SERVED = 0
         return _PW_BROWSER
 
 
 async def close_shared_playwright_browser() -> None:
-    global _PW_RUNTIME, _PW_BROWSER
     async with _PW_LOCK:
-        if _PW_BROWSER is not None:
-            try:
-                await _PW_BROWSER.close()
-            except Exception:
-                pass
-            _PW_BROWSER = None
-        if _PW_RUNTIME is not None:
-            try:
-                await _PW_RUNTIME.stop()
-            except Exception:
-                pass
-            _PW_RUNTIME = None
+        await _close_browser_unlocked()
 
 
 def _parse_playwright_proxy(proxy_url: str | None) -> Optional[Dict[str, str]]:
@@ -1104,6 +1110,12 @@ def _build_pw_proxy_attempt_plan(
     std_proxy_url: Optional[str],
     max_attempts: int = 1,
 ) -> List[Tuple[str, Optional[str]]]:
+    """
+    План проксі для Playwright:
+      - `start_residential=True` (WAF-rescue після 403/429): residential -> standard_pool_fallback.
+      - `start_residential=False` (звичайний JS/XHR-рендер після HTTP 200): `direct` першим,
+        оскільки datacenter `standard_pool` проксі часто ламає HTTPS-тунелі в Chromium.
+    """
     plan: List[Tuple[str, Optional[str]]] = []
     if start_residential:
         if res_proxy_url:
@@ -1115,9 +1127,12 @@ def _build_pw_proxy_attempt_plan(
         else:
             plan.append(('standard_pool_fallback', std_proxy_url))
     else:
-        plan.append(('standard_pool', std_proxy_url))
-        if max_attempts >= 2 and res_proxy_url and res_proxy_url != std_proxy_url:
-            plan.append(('residential_escalation', res_proxy_url))
+        plan.append(('direct', None))
+        if max_attempts >= 2:
+            if res_proxy_url:
+                plan.append(('residential_escalation', res_proxy_url))
+            elif std_proxy_url:
+                plan.append(('standard_pool', std_proxy_url))
     return plan
 
 
@@ -1167,11 +1182,6 @@ def _should_capture_pw_xhr(
 
 
 def _tag_ga4_collect_hit(req_url: str, seq_counter: Dict[str, int]) -> Tuple[str, List[str]]:
-    """
-    Додає унікальний фрагмент `#pw_hit=N` до кожного `/g/collect` або `/collect?` запиту,
-    щоб ідентичні подвійні спрацювання GA4 (`page_view`, `purchase`) НЕ зливались при
-    дедуплікації між `pw_net_req` і `pw_xhr_req`, але один і той самий запит не рахувався двічі.
-    """
     r_low = (req_url or '').lower()
     if '/g/collect' not in r_low and '/collect?' not in r_low:
         return req_url, []
@@ -1202,12 +1212,10 @@ async def fetch_html_playwright_fallback(
     start_residential: bool = False,
 ) -> tuple[str, str, str, bool, int]:
     """
-    Рендерить сторінку у «худому» Playwright (без image/media/font/stylesheet) із одним
-    об'єднаним CMP-селектором, перехопленням мережевих запитів трекінгу (`pw_net_req`) та
-    XHR/Fetch/Ping трафіку (`pw_xhr_req`, `pw_runtime_summary`).
-    Таймаут `networkidle` НЕ виставляє `incomplete_flag = True`, якщо DOM завантажено та
-    витримано фіксоване вікно очікування тегів.
+    1024MB-безпечний Playwright-рендер із авто-ресайклінгом Chromium кожні 8 сторінок,
+    прямим з'єднанням для не-WAF рендеру, коротким таймаутом `12с` та перехопленням XHR/Fetch/Ping.
     """
+    global _PW_PAGES_SERVED
     if not _PLAYWRIGHT_AVAILABLE:
         return '', url, 'disabled', True, 0
 
@@ -1251,11 +1259,17 @@ async def fetch_html_playwright_fallback(
             xhr_counter = {'total': 0}
             collect_seq = {'n': 0}
             resp_headers_obj: Any = None
+            browser_crashed = False
 
             try:
+                if not browser.is_connected():
+                    browser = await _ensure_shared_playwright_browser(force_recycle=True)
+                    if browser is None:
+                        return '', url, 'browser_launch_failed', True, attempts_made
+
                 ctx_kwargs: Dict[str, Any] = {
                     'locale': locale,
-                    'viewport': {'width': 1366, 'height': 768},
+                    'viewport': {'width': 1280, 'height': 720},
                     'ignore_https_errors': True,
                     'user_agent': (
                         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -1272,6 +1286,7 @@ async def fetch_html_playwright_fallback(
                     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
                 )
                 page = await context.new_page()
+                _PW_PAGES_SERVED += 1
 
                 def _on_request(req: Any) -> None:
                     try:
@@ -1319,30 +1334,28 @@ async def fetch_html_playwright_fallback(
 
                 await page.route('**/*', _route_filter)
 
-                nav_resp = await page.goto(url, wait_until='domcontentloaded', timeout=18_000)
+                nav_resp = await page.goto(url, wait_until='domcontentloaded', timeout=12_000)
                 if nav_resp is not None:
                     resp_headers_obj = nav_resp.headers
 
-                # Один об'єднаний CMP-селектор замість послідовного циклу (економить до 2.5с на кожному сайті)
                 try:
                     loc = page.locator(combined_cmp_selector).first
-                    if await loc.is_visible(timeout=500):
-                        await loc.click(timeout=800)
-                        await page.wait_for_timeout(900)
+                    if await loc.is_visible(timeout=450):
+                        await loc.click(timeout=700)
+                        await page.wait_for_timeout(800)
                 except Exception:
                     pass
 
-                # Обмежене вікно очікування тегів без хибного incomplete_flag на живих сайтах
                 try:
-                    await page.wait_for_load_state('networkidle', timeout=3000)
+                    await page.wait_for_load_state('networkidle', timeout=2200)
                 except Exception:
-                    await page.wait_for_timeout(1500)
+                    await page.wait_for_timeout(1200)
                 incomplete_flag = False
 
-                raw_html = await asyncio.wait_for(page.content(), timeout=5.0)
+                raw_html = await asyncio.wait_for(page.content(), timeout=4.0)
                 fin_u = str(page.url or url)
                 try:
-                    page_title = await asyncio.wait_for(page.title(), timeout=3.0)
+                    page_title = await asyncio.wait_for(page.title(), timeout=2.5)
                 except Exception:
                     page_title = ''
 
@@ -1393,6 +1406,11 @@ async def fetch_html_playwright_fallback(
                     last_status_str = f'launched_timeout ({tier_name})'
                 elif any(k in err_low for k in ('err_proxy', 'err_tunnel', '407', 'connection refused')):
                     last_status_str = f'launched_proxy_rejected ({tier_name})'
+                elif any(k in err_low for k in ('target closed', 'browser has been closed', 'crashed', 'disconnected')):
+                    last_status_str = f'launched_error_crash ({tier_name})'
+                    browser_crashed = True
+                elif any(k in err_low for k in ('err_connection', 'err_name_not_resolved', 'err_aborted', 'err_http2')):
+                    last_status_str = f'launched_error_net ({tier_name})'
                 else:
                     last_status_str = f'launched_error ({tier_name})'
                 last_incomplete = True
@@ -1407,5 +1425,7 @@ async def fetch_html_playwright_fallback(
                         await context.close()
                     except Exception:
                         pass
+                if browser_crashed:
+                    await close_shared_playwright_browser()
 
     return last_html, last_final_url, last_status_str, last_incomplete, attempts_made
