@@ -3,8 +3,8 @@ import re
 from urllib.parse import urlparse
 
 MAX_HTML_BYTES = 1_500_000
-CACHE_SCHEMA_VERSION = 31
-MIN_COMPATIBLE_CACHE_SCHEMA = 6
+CACHE_SCHEMA_VERSION = 32
+MIN_COMPATIBLE_CACHE_SCHEMA = 31
 EVERGREEN_MAX_AGE_DAYS = 180
 MAX_DISPLAY_GA4_IDS = 50
 
@@ -110,7 +110,7 @@ GTM_FALSE_POSITIVES = {
     'GTM-LABEL', 'GTM-VALUE', 'GTM-TRIGGER', 'GTM-VARIABLE', 'GTM-TAG', 'GTM-MACRO'
 }
 
-# v24.3: Пріоритетні розширені операційні ролі маркетингу, digital, growth та e-commerce
+# v24.5: Пріоритетні розширені операційні ролі маркетингу, digital, growth та e-commerce
 ROLES_REGEX_PART = (
     r'(?:CMO|Chief Marketing Officer|VP of Marketing|VP Marketing|SVP Marketing|SVP of Marketing|'
     r'Head of Marketing|Marketing Director|Director of Marketing|Head of Digital Marketing|'
@@ -248,8 +248,12 @@ UI_ACTION_WORDS_BLACKLIST = {
     'читати', 'детальніше', 'дивитися', 'дивитись', 'переглянути', 'написати',
     'зв’язатися', 'звязатися', 'автор', 'спікер', 'експерт', 'блог', 'стаття',
     'команда', 'кейс', 'відгук', 'клієнт', 'партнер', 'модератор', 'ведучий',
+    'новини', 'архів', 'прес-реліз', 'пресреліз', 'кар’єра', 'вакансії',
     'read', 'more', 'view', 'author', 'speaker', 'expert', 'blog', 'article',
     'client', 'building', 'link', 'seo', 'ppc', 'smm', 'growth', 'team', 'about',
+    'news', 'archive', 'archives', 'newsroom', 'pressroom', 'editorial', 'update',
+    'updates', 'release', 'releases', 'report', 'reports', 'story', 'stories',
+    'spotlight', 'featured', 'overview', 'careers', 'career', 'vacancy', 'vacancies',
     'mehr', 'weiterlesen', 'kontakt', 'impressum', 'lire', 'suite', 'ver', 'más',
     'immer', 'schritt', 'voraus', 'überblick', 'ueberblick', 'themen', 'karriere',
     'premium', 'quality', 'best', 'top', 'original', 'official', 'exclusive', 'standard',
@@ -518,6 +522,10 @@ STOP_NAME_WORDS = {
     'Наші', 'Ваші', 'Нова', 'Повна', 'Більше', 'Меню', 'Головна', 'Сторінка',
     'Публічна', 'Оферта', 'Договір', 'Персональних', 'Даних', 'Захисту', 'Права',
     'Читати', 'Детальніше', 'Дивитися', 'Переглянути', 'Автор', 'Спікер', 'Експерт',
+    'Новини', 'Архів', 'Прес-реліз', 'Пресреліз', 'Вакансії',
+    'News', 'Archive', 'Archives', 'Newsroom', 'Pressroom', 'Editorial', 'Update',
+    'Updates', 'Release', 'Releases', 'Report', 'Reports', 'Story', 'Stories',
+    'Spotlight', 'Featured', 'Overview', 'Careers', 'Career', 'Vacancy', 'Vacancies',
     'Building', 'Link', 'Кейс', 'Відгук', 'Стаття',
     'Керівники', 'Менеджери', 'Директори', 'Засновники', 'Співробітники',
     'Executives', 'Managers', 'Directors', 'Founders', 'Employees',
@@ -610,11 +618,21 @@ KNOWN_JURISDICTION_HINTS: dict[str, str] = {
     'liki24.com': 'UA_PDP',
     'asos.com': 'UK_GDPR',
     'ottogroup.com': 'EU_EEA_GDPR',
+    'adidas.com': 'EU_EEA_GDPR',
+    'hugoboss.com': 'EU_EEA_GDPR',
+    'wefox.com': 'EU_EEA_GDPR',
+    'snipes.de': 'EU_EEA_GDPR',
+    'zooplus.de': 'EU_EEA_GDPR',
+    'flaschenpost.de': 'EU_EEA_GDPR',
     'ringostat.com': 'UA_PDP',
     'macpaw.com': 'UA_PDP',
     'readdle.com': 'UA_PDP',
     'cher17.com': 'UA_PDP',
     'ajax.systems': 'UA_PDP',
+    'monobank.ua': 'UA_PDP',
+    'silpo.ua': 'UA_PDP',
+    'intertop.ua': 'UA_PDP',
+    'rozetka.com.ua': 'UA_PDP',
     'zalando.de': 'EU_EEA_GDPR',
     'otto.de': 'EU_EEA_GDPR',
     'aboutyou.de': 'EU_EEA_GDPR',
@@ -678,14 +696,14 @@ DEPARTMENT_OR_ADMISSIONS_PREFIXES = (
     'department', 'faculty', 'edu', 'study', 'courses', 'academy',
     'booking', 'reservation', 'delivery', 'logistics', 'export', 'import',
     'logistik', 'versand', 'expedition', 'logistica', 'logistyka', 'magazyn',
-    'institutionen', 'behoerden', 'publicsector'
+    'institutionen', 'behoerden', 'publicsector', 'acquiring', 'program', 'speakers'
 )
 SUPPORT_PREFIXES = (
     'support', 'supportua', 'supportyo', 'help', 'service', 'care', 'customerservice',
-    'customercare', 'client', 'clients', 'shop', 'store', 'hotline', 'callcenter',
-    'kundenservice', 'kundendienst', 'kundenbetreuung', 'hilfe', 'reklamation',
-    'serviceclient', 'sav', 'soporte', 'atencionalcliente', 'ayuda',
-    'assistenza', 'servizioclienti', 'pomoc', 'reklamacje', 'bok',
+    'customercare', 'consumercare', 'questions', 'client', 'clients', 'shop', 'store',
+    'hotline', 'callcenter', 'kundenservice', 'kundendienst', 'kundenbetreuung',
+    'hilfe', 'reklamation', 'serviceclient', 'sav', 'soporte', 'atencionalcliente',
+    'ayuda', 'assistenza', 'servizioclienti', 'pomoc', 'reklamacje', 'bok',
     'klantenservice', 'kundeservice', 'kundtjanst'
 )
 PR_MEDIA_PREFIXES = (
@@ -696,6 +714,8 @@ PR_MEDIA_PREFIXES = (
 LOW_PRIORITY_PREFIXES = (
     'privacy', 'privacyrequest', 'legal', 'notices', 'notice', 'legalnotices',
     'datenschutz', 'data', 'datarequest', 'dataprotection', 'dpo', 'compliance',
+    'finmonitoring', 'monitoring', 'ofrequest', 'aml', 'kyc', 'sanctions', 'fraud',
+    'antifraud', 'risk', 'audit',
     'productcompliance', 'productsafety', 'product-safety', 'produktsicherheit', 'recall',
     'impressum',
     'arenda', 'orenda', 'rent', 'lease', 'leasing', 'realestate', 'immobilien',
@@ -733,7 +753,8 @@ NON_PERSON_TOKENS = (
     | {
         'corp', 'department', 'dept', 'official', 'press', 'dsa', 'concerns',
         'regulatory', 'ops', 'whsl', 'laadpalen', 'zonnepanelen', 'energie',
-        'installatie', 'impressum', 'productcompliance', 'productsafety', 'institutionen', 'new'
+        'installatie', 'impressum', 'productcompliance', 'productsafety',
+        'institutionen', 'new', 'request', 'requests', 'bark'
     }
 )
 
@@ -773,7 +794,7 @@ CONTACT_ANCHOR_TEXT_KEYWORDS = (
     'chi siamo', 'over ons', 'skontaktuj się', 'o nas', 'kontakta oss', 'om oss'
 )
 
-# v24.3: Розширено Enterprise MarTech / Analytics / CDP сигнатури
+# v24.5: Enterprise MarTech / Analytics / CDP сигнатури (усунуто false-positive 'sp.js')
 AD_AND_ANALYTICS_SIGNATURES = {
     'Meta Pixel': [
         'connect.facebook.net', 'fbevents.js', 'fbq(', 'facebook.com/tr',
@@ -798,7 +819,7 @@ AD_AND_ANALYTICS_SIGNATURES = {
     'Tealium': ['tags.tiqcdn.com', 'utag.js', 'utag_data'],
     'Amplitude': ['cdn.amplitude.com', 'api2.amplitude.com', 'amplitude.getinstance'],
     'Mixpanel': ['cdn.mxpnl.com', 'api-js.mixpanel.com', 'mixpanel.init('],
-    'Snowplow': ['sp.js', 'snowplowanalytics', 'window.snowplow'],
+    'Snowplow': ['snowplowanalytics', 'window.snowplow', 'snowplow.js', '/sp.js', 'sp.min.js'],
     'Braze': ['js.appboycdn.com', 'sdk.iad-01.braze.com', 'braze.initialize'],
     'Dynamic Yield': ['cdn.dynamicyield.com', 'cdn-eu.dynamicyield.com'],
     'Optimizely': ['cdn.optimizely.com', 'optimizely.com/js/'],
