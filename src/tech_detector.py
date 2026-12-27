@@ -237,12 +237,6 @@ def append_external_tech_evidence(
     source: str,
     evidence_detail: str,
 ) -> None:
-    """
-    Гарантує відсутність «примарних» технологій: будь-яка платформа, додана з DNS
-    (`DETECTED_IN_DNS`) або PIM/CMS (`DETECTED_IN_HTML`), синхронно записується в
-    `detected_technologies_list`, `confirmed_martech_platforms`, `tech_verification_tiers`,
-    `technology_evidence_json`, `technology_evidence` та `technology_evidence_summary`.
-    """
     if not tech_name or not isinstance(tech_info, dict):
         return
 
@@ -293,13 +287,6 @@ def append_external_tech_evidence(
 
 
 def analyze_xhr_fetch_tracking_signals(html_str: str, page_url: str) -> Dict[str, Any]:
-    """
-    v24.5 XHR/Fetch/Ping Runtime Traffic Analyzer:
-    Аналізує перехоплені Playwright XHR/Fetch/Beacon запити (`pw_xhr_req`, `pw_runtime_summary`),
-    виявляє server-side tracking на нестандартних першосторонніх піддоменах (`x99.domain.com/collect`),
-    Cloudflare Zaraz (`/cdn-cgi/zaraz/`) та first-party проксі-шляхах (`/sgtm/collect`, `/capi/`, `/mp/collect`).
-    Інваріант: `xhr_fetch_traffic_analyzed` є True ЛИШЕ якщо `xhr_fetch_requests_inspected > 0`.
-    """
     reg_dom = _extract_reg_domain_for_sgtm(page_url)
     summary: Dict[str, Any] = {}
     m_sum = PW_RUNTIME_SUMMARY_RE.search(html_str or '')
@@ -360,12 +347,6 @@ def detect_first_party_sgtm_endpoints(
     net_urls: list[str],
     page_url: str,
 ) -> list[tuple[str, str]]:
-    """
-    Виявляє серверний трекінг (sGTM / Cloudflare Zaraz / CAPI / First-Party Collector) на першосторонніх
-    піддоменах та `/cdn-cgi/zaraz/` у мережевих запитах Playwright, параметрах `transport_url` і HTML/GTM.
-    Повертає список кортежів `(evidence_tier, evidence_str)` з ієрархією
-    `RUNTIME_NETWORK_VERIFIED` / `CONFIGURED_IN_GTM` / `DETECTED_IN_HTML`.
-    """
     reg_dom = _extract_reg_domain_for_sgtm(page_url)
     if not reg_dom or '.' not in reg_dom:
         return []
@@ -600,13 +581,6 @@ def extract_account_scale_signals(
     canonical_domain: str = '',
     tls_corporate_sans: list[str] | None = None,
 ) -> Dict[str, Any]:
-    """
-    v24.5 Суворий підрахунок ринків:
-    `estimated_markets_count` НЕ роздувається лише з мовних версій `hreflang` на одному домені.
-    Ринок зараховується за підтвердженими локалізованими доменами/піддоменами, регіональними
-    шляхами з кодом країни (`en-us`, `de-at`), корпоративними TLS SAN, сестринськими доменами
-    рекламодавця або регіональними GA4-властивостями (>=4).
-    """
     reg_dom = _extract_reg_domain_for_sgtm(f'https://{canonical_domain}/') if canonical_domain else ''
     locales: Set[str] = set()
     localized_hosts: Set[str] = set()
@@ -685,7 +659,6 @@ def detect_agency_credits_from_html_and_gtm(
                 continue
             return cand
 
-    # Не приписуємо стороннє агентство-підрядника самому агентству (фікс netpeak.ua -> Inweb Agency)
     if gtm_js and b_low not in KNOWN_AGENCY_SELF_BRANDS:
         for rx, sig_key, label in KNOWN_GTM_AGENCY_PATTERNS:
             if b_low and sig_key == b_low:
@@ -734,14 +707,14 @@ def detect_tech_with_evidence(
     scan_completeness: str = 'full',
 ) -> dict:
     """
-    v24.5 Technical Evidence Engine:
+    v24.5 (Build 0.0.315) Technical Evidence Engine:
     Жорстка ієрархія доказів:
-      1. `allowlisted_in_csp` — лише дозвіл у HTTP CSP (не підтверджує активний тег);
+      1. `allowlisted_in_csp` — лише дозвіл у HTTP CSP;
       2. `DETECTED_IN_HTML` / `DETECTED_IN_DNS` — статична розмітка або DNS;
       3. `CONFIGURED_IN_GTM` — підтверджена конфігурація в розпакованому `gtm.js`;
-      4. `RUNTIME_NETWORK_VERIFIED` — найвищий доказ (реальні мережеві запити Playwright
-         або Set-Cookie).
-    Якщо sGTM не виявлено позитивно, `server_side_tracking_assessment = 'SERVER_SIDE_TRACKING_STATUS_UNKNOWN'`.
+      4. `RUNTIME_NETWORK_VERIFIED` — реальні мережеві запити Playwright або Set-Cookie.
+    Якщо GA4 налаштований у коді/GTM і при цьому виявлено активний 1st-party sGTM-проксі у
+    рантаймі, `tag_runtime_status = 'SERVER_SIDE_ROUTED'` (усуває хибний `CONSENT_GATED_OR_SILENT`).
     """
     html_str = html or ''
     gtm_str = gtm_js or ''
@@ -934,8 +907,16 @@ def detect_tech_with_evidence(
         t: info['verification_tier'] for t, info in evidence_map.items()
     }
 
+    # Фікс Build 0.0.315: якщо активний 1st-party sGTM підтверджений у рантаймі (Rozetka, Snipes, Intertop),
+    # GA4 маршрутизується через серверний проксі -> SERVER_SIDE_ROUTED, а НЕ CONSENT_GATED_OR_SILENT.
+    has_runtime_sgtm = (
+        tech_verification_tiers.get('Server-Side GTM (sGTM)') == 'RUNTIME_NETWORK_VERIFIED'
+        or bool(xhr_info['xhr_first_party_collect_endpoints'])
+    )
     if ga4_tier == 'RUNTIME_NETWORK_VERIFIED':
         tag_runtime_status = 'RUNTIME_NETWORK_VERIFIED'
+    elif (html_ga4_ids or gtm_ga4_ids) and has_runtime_sgtm:
+        tag_runtime_status = 'SERVER_SIDE_ROUTED'
     elif (html_ga4_ids or gtm_ga4_ids) and xhr_info['xhr_fetch_traffic_analyzed'] and not net_ga4_ids:
         tag_runtime_status = 'CONSENT_GATED_OR_SILENT'
     elif gtm_ga4_ids or valid_gtms:
@@ -1178,11 +1159,6 @@ async def fetch_google_ads_transparency_intel_v23_1(
 
 
 def _collect_dept_names(raw_val: Any, target_set: Set[str]) -> None:
-    """
-    Нормалізує значення відділів із різних ATS (Workable повертає `list[str]`,
-    Greenhouse — `list[dict]`, SmartRecruiters — `dict`, Lever — `str`),
-    виключаючи подвійну серіалізацію на кшталт `"['Retail']"`.
-    """
     if not raw_val:
         return
     if isinstance(raw_val, str):
