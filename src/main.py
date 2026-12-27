@@ -193,6 +193,10 @@ LOW_VALUE_LIVE_EMAIL_TYPES = {
     'influencer_gifting_inbox', 'department_or_general_inbox', 'admissions_or_department_inbox',
 }
 
+DO_NOT_CONTACT_EMAIL_TYPES = LOW_VALUE_LIVE_EMAIL_TYPES | {
+    'wholesale_or_sales_inbox', 'regional_branch_inbox',
+}
+
 EU_VAT_EXTRACT_RE = re.compile(
     r"\b((?:ATU|BE0?|BG|CY|CZ|DE|DK|EE|EL|ES|FI|FR[A-Z0-9]{2}|HR|HU|IE|IT|LT|LU|LV|MT|NL|PL|PT|RO|SE|SI|SK|XI)\d{7,12}[A-Z0-9]{0,3})\b"
 )
@@ -335,6 +339,17 @@ def _ensure_full_v24_schema(rec: dict, canonical_domain: str, default_region: st
     )
     rec['company_linkedin_people_url'] = company_li_people
 
+    # P0 Build 0.0.316: Do Not Contact скриньки не віддаються у best_email (залишаються в all_emails)
+    if rec.get('best_email') and rec.get('best_email_type') in DO_NOT_CONTACT_EMAIL_TYPES:
+        suppressed_type = rec.get('best_email_type')
+        rec['best_email'] = None
+        rec['email_domain'] = None
+        rec['best_email_type'] = None
+        rec['best_email_confidence'] = 'NONE'
+        rec['email_verification_confidence'] = 'NONE'
+        rec['email_source_url'] = None
+        rec['email_source_note'] = f'Non-outreach channel ({suppressed_type}) excluded from best_email; see all_emails'
+
     best_em = rec.get('best_email')
     if best_em and (not rec.get('best_email_confidence') or rec.get('best_email_confidence') == 'NONE'):
         rec['best_email_confidence'] = 'OBSERVED_ON_SITE'
@@ -425,12 +440,15 @@ def _ensure_full_v24_schema(rec: dict, canonical_domain: str, default_region: st
         has_confirmed_legitimate_interest=False, input_domain=in_dom, eu_vat=eu_vat, official_address=off_addr,
     )
     rec['outreach_compliance_block'] = comp_code
-    if comp_blk and rec.get('next_best_action'):
-        rec['next_best_action'] = enforce_outreach_compliance_guardrail(
-            str(rec['next_best_action']), comp_code, dm_name=rec.get('decision_maker_name'),
-            dm_role=rec.get('decision_maker_role'), dm_buyer_fit_status=dm_buyer_fit,
-            company_linkedin_people_url=company_li_people,
-        )
+    if comp_blk:
+        rec['dm_predicted_email'] = None
+        rec['dm_predicted_email_status'] = 'suppressed_compliance_block'
+        if rec.get('next_best_action'):
+            rec['next_best_action'] = enforce_outreach_compliance_guardrail(
+                str(rec['next_best_action']), comp_code, dm_name=rec.get('decision_maker_name'),
+                dm_role=rec.get('decision_maker_role'), dm_buyer_fit_status=dm_buyer_fit,
+                company_linkedin_people_url=company_li_people,
+            )
 
     tz_info = resolve_prospect_timezone_and_locale_v23(
         canonical_domain, rec.get('e164_phone'), c_hint, '',
@@ -643,7 +661,7 @@ async def publish_apify_run_executive_summary(metrics: Dict[str, int], is_final:
         await Actor.set_status_message(status_msg)
         if is_final and total > 0:
             summary_md = (
-                f"# B2B MarTech & Account Intelligence v24.5 (Build 0.0.315) — Executive Summary\n\n"
+                f"# MarTech Stack Intelligence & Tracking Gap Auditor v24.5 (Build 0.0.316) — Executive Summary\n\n"
                 f"| Metric | Count | Share |\n|---|---|---|\n"
                 f"| **Total Domains Processed** | **{total}** | 100% |\n"
                 f"| **Successfully Scanned Domains** | **{metrics.get('valid_scanned', 0)}** | {round(metrics.get('valid_scanned', 0) * 100 / max(1, total))}% |\n"
@@ -1009,12 +1027,12 @@ async def process_domain(
                         continue
                     if not is_evergreen and cached_record.get('_schema', 0) < MIN_COMPATIBLE_CACHE_SCHEMA:
                         continue
-                    if cached_record.get('status') not in ('success', 'no_contacts_found'):
+                    if cached_record.get('status') not in ('success', 'partial_success', 'no_contacts_found', 'partial_no_contacts'):
                         continue
                     if is_waf_challenge_page('', str(cached_record.get('page_title') or '')):
                         continue
                     if (
-                        cached_record.get('status') == 'no_contacts_found'
+                        cached_record.get('status') in ('no_contacts_found', 'partial_no_contacts')
                         and not cached_record.get('detected_technologies')
                         and not cached_record.get('best_email')
                         and not cached_record.get('primary_phone')
@@ -1234,7 +1252,8 @@ async def process_domain(
             ),
             'well_known': fetch_store_and_well_known_bundle(client, canonical_domain, html),
             'ads_rpc': fetch_google_ads_transparency_intel_v23_1(
-                client, canonical_domain, extract_etld_plus_one, INFRA_SAN_DENYLIST
+                client, canonical_domain, extract_etld_plus_one, INFRA_SAN_DENYLIST,
+                proxy_config=proxy_config,
             ),
             'wikidata': query_wikidata_holding_and_ceo(client, canonical_domain),
             'rdap': fetch_rdap_domain_maturity_v23(client, canonical_domain),
@@ -1562,6 +1581,21 @@ async def process_domain(
         ) if all_emails_list else None
     )
 
+    # P0 Build 0.0.316: Не виводити Do Not Contact скриньки (support/legal/press) у best_email
+    if best_email and best_email_type in DO_NOT_CONTACT_EMAIL_TYPES:
+        suppressed_em_type = best_email_type
+        best_email = None
+        email_domain = None
+        best_email_type = None
+        best_email_confidence = 'NONE'
+        email_source_url = None
+        dnc_note = f'Non-outreach channel ({suppressed_em_type}) observed in all_emails — excluded from best_email'
+        if email_source_note and 'DM Email Pattern Hypothesis' in email_source_note:
+            hyp_part = email_source_note.split('DM Email Pattern Hypothesis', 1)[1]
+            email_source_note = f'{dnc_note} | DM Email Pattern Hypothesis{hyp_part}'
+        else:
+            email_source_note = dnc_note
+
     linkedin_url = socials_with_source.get('linkedin', (None, None))[0]
     company_li_people_url = build_company_linkedin_people_url(linkedin_url, canonical_domain)
     data_sensitivity = derive_data_source_sensitivity(dm_source_type, email_source_type, gdpr_jurisdiction)
@@ -1569,6 +1603,17 @@ async def process_domain(
         gdpr_jurisdiction, data_sensitivity, canonical_domain=canonical_domain, country_hint=country_hint,
         has_confirmed_legitimate_interest=False, input_domain=domain_key, eu_vat=resolved_eu_vat, official_address=resolved_official_address,
     )
+
+    # P0 Build 0.0.316: Обнуляти dm_predicted_email при DACH §7 UWG / EU Impressum блоці
+    if compliance_blocked and dm_predicted_email:
+        dm_predicted_email = None
+        dm_predicted_email_status = 'suppressed_compliance_block'
+        if email_source_note and 'DM Email Pattern Hypothesis' in email_source_note:
+            clean_note = email_source_note.split(' | DM Email Pattern Hypothesis', 1)[0]
+            if clean_note.startswith('DM Email Pattern Hypothesis'):
+                email_source_note = f'DM email hypothesis suppressed ({compliance_block_code})'
+            else:
+                email_source_note = f'{clean_note} | DM email hypothesis suppressed ({compliance_block_code})'
 
     sales_readiness_verdict, icp_fit_tier, technical_signal_strength, contact_quality_tier, enrichment_status, confidence_warning, detected_signals, sales_opportunity, next_best_action = evaluate_qualification_v180(
         company_category, tech_info, best_email, best_email_type, primary_phone, dm_name, dm_role,
@@ -1607,8 +1652,14 @@ async def process_domain(
         dns_warn = f'Warning: DNS lookup failed for {best_email}. Verify manually before outbound.'
         confidence_warning = f'{dns_warn} | {confidence_warning}' if (confidence_warning and confidence_warning != 'None') else dns_warn
 
-    final_status = 'success' if bool(best_email or primary_phone) else 'no_contacts_found'
+    # P0 Build 0.0.316: Чесний status — partial_success / partial_no_contacts при неповному скані
     scan_comp = str(tech_info.get('tech_scan_completeness') or 'full')
+    has_any_contact = bool(best_email or primary_phone or all_emails_list)
+    if has_any_contact:
+        final_status = 'success' if scan_comp == 'full' else 'partial_success'
+    else:
+        final_status = 'no_contacts_found' if scan_comp == 'full' else 'partial_no_contacts'
+
     needs_rescan = bool(scan_comp != 'full' or not detected_tech_list or (not tech_info['has_gtm'] and not tech_info['has_ga4'] and pw_had_timeout_or_block))
     seg_gw = dns_info.get('email_security_gateway') or ('Proofpoint/Mimecast' if (deliverability_check and 'Proofpoint/Mimecast' in deliverability_check) else None)
     open_jobs_count = int(ats_info['open_positions_total']) if ats_info.get('open_positions_total') is not None else None
@@ -1873,11 +1924,11 @@ async def process_domain(
         'all_phones': '; '.join(all_phones_list) if all_phones_list else None, 'last_checked_at': checked_at,
     }
 
-    if compliance_dpo_email and not result_record.get('best_email'):
+    if compliance_dpo_email and not result_record.get('best_email') and not result_record.get('email_source_note'):
         result_record['email_source_note'] = f'Compliance/DPO address isolated ({compliance_dpo_email}); excluded from cold sales'
 
     is_worth_caching = not is_waf_challenge_page(html, page_title or '') and not homepage_was_soft_404 and bool(best_email or primary_phone or detected_tech_list)
-    if cache_store is not None and final_status in ('success', 'no_contacts_found') and is_worth_caching:
+    if cache_store is not None and final_status in ('success', 'partial_success', 'no_contacts_found', 'partial_no_contacts') and is_worth_caching:
         cache_payload = build_safe_cache_payload(result_record, prior_cached_for_safe_write)
         try:
             await cache_store.set_value(canonical_kv_key, cache_payload)
@@ -2106,10 +2157,12 @@ async def main() -> None:
                     'sales_ready_count': metrics_counter['sales_ready'], 'escalation_needed_count': metrics_counter['escalation_needed'],
                     'research_priority_count': metrics_counter['research_priority'], 'xhr_analyzed_count': metrics_counter['xhr_analyzed'],
                     'buying_intent_count': metrics_counter['buying_intent_detected'],
-                    'live_success_count': metrics_counter['status_success'] + metrics_counter['status_success (seed_merged)'],
+                    'live_success_count': metrics_counter['status_success'] + metrics_counter['status_partial_success'] + metrics_counter['status_success (seed_merged)'],
+                    'partial_success_count': metrics_counter['status_partial_success'],
                     'cache_or_seed_fallback_count': metrics_counter['cache_or_seed_fallbacks'],
                     'playwright_rendered_count': metrics_counter['playwright_rendered'],
-                    'no_contacts_count': metrics_counter['status_no_contacts_found'], 'blocked_count': metrics_counter['status_blocked'],
+                    'no_contacts_count': metrics_counter['status_no_contacts_found'] + metrics_counter['status_partial_no_contacts'],
+                    'blocked_count': metrics_counter['status_blocked'],
                     'dns_error_count': metrics_counter['status_dns_error'],
                     'timeout_unfinished_count': metrics_counter['status_run_timeout_unfinished'],
                     'max_cache_age_days': max_cache_age_days, 'bypass_hopeless_waf': bypass_hopeless_waf,
