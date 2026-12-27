@@ -1,6 +1,6 @@
 {
   "actorSpecification": 1,
-  "name": "b2b-lead-pixel-enricher",
+  "name": "martech-stack-tracking-auditor",
   "title": "MarTech Stack Intelligence & Tracking Gap Auditor",
   "description": "Audit B2B & e-commerce MarTech stacks, first-party sGTM endpoints, and tracking gaps at scale. Uses Playwright XHR inspection & GTM unpacking to detect duplicate GA4 firing, Consent Mode v2 gaps, Google Ads activity, and GLEIF/VIES KYB—with built-in DE/EU compliance guardrails.",
   "version": "24.5",
