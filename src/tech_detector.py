@@ -219,6 +219,13 @@ _ADS_RPC_LAST_CALL_MONO = 0.0
 _ADS_RPC_MIN_INTERVAL_SEC = 0.35
 
 
+def _format_id_list_with_more(ids: list[str] | set[str], limit: int = 3) -> str:
+    ordered = sorted(ids) if isinstance(ids, set) else list(ids)
+    if len(ordered) <= limit:
+        return ', '.join(ordered)
+    return f"{', '.join(ordered[:limit])} (+{len(ordered) - limit} more)"
+
+
 def _extract_reg_domain_for_sgtm(page_url: str) -> str:
     host = (urlparse(page_url or '').hostname or '').lower().removeprefix('www.').strip('.')
     parts = [p for p in host.split('.') if p]
@@ -707,14 +714,12 @@ def detect_tech_with_evidence(
     scan_completeness: str = 'full',
 ) -> dict:
     """
-    v24.5 (Build 0.0.315) Technical Evidence Engine:
+    v24.5 (Build 0.0.316) Technical Evidence Engine:
     Жорстка ієрархія доказів:
       1. `allowlisted_in_csp` — лише дозвіл у HTTP CSP;
       2. `DETECTED_IN_HTML` / `DETECTED_IN_DNS` — статична розмітка або DNS;
       3. `CONFIGURED_IN_GTM` — підтверджена конфігурація в розпакованому `gtm.js`;
       4. `RUNTIME_NETWORK_VERIFIED` — реальні мережеві запити Playwright або Set-Cookie.
-    Якщо GA4 налаштований у коді/GTM і при цьому виявлено активний 1st-party sGTM-проксі у
-    рантаймі, `tag_runtime_status = 'SERVER_SIDE_ROUTED'` (усуває хибний `CONSENT_GATED_OR_SILENT`).
     """
     html_str = html or ''
     gtm_str = gtm_js or ''
@@ -792,25 +797,55 @@ def detect_tech_with_evidence(
     valid_gtms = sorted({g.upper() for g in (gtm_ids or []) if is_valid_gtm_id(g)})
     if valid_gtms:
         gtm_tier = 'CONFIGURED_IN_GTM' if gtm_str else 'DETECTED_IN_HTML'
-        _record_tech('Google Tag Manager', gtm_tier, 'gtm_container' if gtm_str else 'html', f'Container IDs: {", ".join(valid_gtms[:4])}')
+        _record_tech(
+            'Google Tag Manager',
+            gtm_tier,
+            'gtm_container' if gtm_str else 'html',
+            f'Container IDs: {_format_id_list_with_more(valid_gtms, limit=4)}',
+        )
 
     html_ga4_ids = _extract_ga4_ids_from_text(html_clean_body, is_gtm=False)
     gtm_ga4_ids = _extract_ga4_ids_from_text(gtm_str, is_gtm=True)
     net_ga4_ids = set(runtime_ga4_hit_counts.keys())
 
     if net_ga4_ids:
-        _record_tech('Google Analytics (GA4)', 'RUNTIME_NETWORK_VERIFIED', 'runtime_network', f'Active /g/collect hits for {", ".join(sorted(net_ga4_ids)[:3])}')
+        _record_tech(
+            'Google Analytics (GA4)',
+            'RUNTIME_NETWORK_VERIFIED',
+            'runtime_network',
+            f'Active /g/collect hits for {_format_id_list_with_more(net_ga4_ids, limit=3)}',
+        )
     elif gtm_ga4_ids:
-        _record_tech('Google Analytics (GA4)', 'CONFIGURED_IN_GTM', 'gtm_container', f'Measurement IDs in GTM: {", ".join(sorted(gtm_ga4_ids)[:3])}')
+        _record_tech(
+            'Google Analytics (GA4)',
+            'CONFIGURED_IN_GTM',
+            'gtm_container',
+            f'Measurement IDs in GTM: {_format_id_list_with_more(gtm_ga4_ids, limit=3)}',
+        )
     elif html_ga4_ids:
-        _record_tech('Google Analytics (GA4)', 'DETECTED_IN_HTML', 'html', f'Measurement IDs in HTML: {", ".join(sorted(html_ga4_ids)[:3])}')
+        _record_tech(
+            'Google Analytics (GA4)',
+            'DETECTED_IN_HTML',
+            'html',
+            f'Measurement IDs in HTML: {_format_id_list_with_more(html_ga4_ids, limit=3)}',
+        )
 
     gads_html = set(GOOGLE_ADS_REGEX.findall(html_clean_body))
     gads_gtm = set(GOOGLE_ADS_REGEX.findall(gtm_str))
     if gads_gtm:
-        _record_tech('Google Ads Conversion', 'CONFIGURED_IN_GTM', 'gtm_container', f'Conversion IDs in GTM: {", ".join(sorted(gads_gtm)[:3])}')
+        _record_tech(
+            'Google Ads Conversion',
+            'CONFIGURED_IN_GTM',
+            'gtm_container',
+            f'Conversion IDs in GTM: {_format_id_list_with_more(gads_gtm, limit=3)}',
+        )
     elif gads_html:
-        _record_tech('Google Ads Conversion', 'DETECTED_IN_HTML', 'html', f'Conversion IDs in HTML: {", ".join(sorted(gads_html)[:3])}')
+        _record_tech(
+            'Google Ads Conversion',
+            'DETECTED_IN_HTML',
+            'html',
+            f'Conversion IDs in HTML: {_format_id_list_with_more(gads_html, limit=3)}',
+        )
 
     for m_loader in SGTM_CUSTOM_LOADER_REGEX.findall(html_clean_body):
         _record_tech('Server-Side GTM (sGTM)', 'DETECTED_IN_HTML', 'html', f'Custom sGTM loader: {m_loader[:100]}')
@@ -907,8 +942,6 @@ def detect_tech_with_evidence(
         t: info['verification_tier'] for t, info in evidence_map.items()
     }
 
-    # Фікс Build 0.0.315: якщо активний 1st-party sGTM підтверджений у рантаймі (Rozetka, Snipes, Intertop),
-    # GA4 маршрутизується через серверний проксі -> SERVER_SIDE_ROUTED, а НЕ CONSENT_GATED_OR_SILENT.
     has_runtime_sgtm = (
         tech_verification_tiers.get('Server-Side GTM (sGTM)') == 'RUNTIME_NETWORK_VERIFIED'
         or bool(xhr_info['xhr_first_party_collect_endpoints'])
@@ -1072,6 +1105,7 @@ async def fetch_google_ads_transparency_intel_v23_1(
     etld_func: Callable[[str], tuple[str, str]],
     infra_denylist: tuple[str, ...] = (),
     proxy_url: Optional[str] = None,
+    proxy_config: Any = None,
 ) -> Dict[str, Any]:
     global _ADS_RPC_LAST_CALL_MONO
     out: Dict[str, Any] = {
@@ -1093,13 +1127,7 @@ async def fetch_google_ads_transparency_intel_v23_1(
         'Origin': 'https://adstransparency.google.com',
         'Referer': 'https://adstransparency.google.com/',
     }
-    req_kwargs: Dict[str, Any] = {
-        'data': {'f.req': json.dumps(payload)},
-        'headers': headers,
-        'timeout': 3.2,
-    }
-    if proxy_url:
-        req_kwargs['proxies'] = {'http': proxy_url, 'https': proxy_url}
+    active_proxy_url = proxy_url
 
     async with _ADS_RPC_SEMAPHORE:
         for attempt in range(2):
@@ -1109,10 +1137,23 @@ async def fetch_google_ads_transparency_intel_v23_1(
                 await asyncio.sleep(wait_s)
             _ADS_RPC_LAST_CALL_MONO = time.monotonic()
 
+            req_kwargs: Dict[str, Any] = {
+                'data': {'f.req': json.dumps(payload)},
+                'headers': headers,
+                'timeout': 3.2,
+            }
+            if active_proxy_url:
+                req_kwargs['proxies'] = {'http': active_proxy_url, 'https': active_proxy_url}
+
             try:
                 resp = await http_client.post(rpc_url, **req_kwargs)
                 if resp.status_code == 429 and attempt == 0:
-                    await asyncio.sleep(1.0)
+                    if proxy_config is not None:
+                        try:
+                            active_proxy_url = await proxy_config.new_url()
+                        except Exception:
+                            pass
+                    await asyncio.sleep(0.8)
                     continue
                 if resp.status_code == 200 and resp.text:
                     body = resp.text.lstrip(")]}'\n ")
