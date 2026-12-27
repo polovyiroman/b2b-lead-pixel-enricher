@@ -2,7 +2,7 @@
   "actorSpecification": 1,
   "name": "b2b-lead-pixel-enricher",
   "title": "MarTech Stack Intelligence & Tracking Gap Auditor",
-  "description": "Evidence-driven MarTech stack intelligence, first-party sGTM & tracking gap auditor (v24.5) built for performance agencies, analytics consultants, and Clay/RevOps pipelines. Combines Playwright XHR/Fetch runtime inspection, GTM container unpacking, 4-tier verification (RUNTIME_NETWORK_VERIFIED to CSP allowlist), GA4 duplicate & Consent Mode v2 gap detection, Google Ads Transparency, KYB (GLEIF/VIES), and programmatic DE/AT §7 UWG & EU GDPR compliance guardrails.",
+  "description": "Audit B2B & e-commerce MarTech stacks, first-party sGTM endpoints, and tracking gaps at scale. Uses Playwright XHR inspection & GTM unpacking to detect duplicate GA4 firing, Consent Mode v2 gaps, Google Ads activity, and GLEIF/VIES KYB—with built-in DE/EU compliance guardrails.",
   "version": "24.5",
   "buildTag": "latest",
   "minMemoryMbytes": 2048,
