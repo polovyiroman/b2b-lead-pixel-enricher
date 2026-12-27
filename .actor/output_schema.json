@@ -1,19 +1,25 @@
 {
   "actorOutputSchemaVersion": 1,
-  "title": "B2B Website Tech Signal & Account Intelligence Output",
-  "description": "Enriched B2B lead records and MarTech audit dataset views.",
+  "title": "MarTech Stack Intelligence & Tracking Gap Audit Output (v24.5)",
+  "description": "Structured MarTech stack verification, first-party sGTM runtime audit, tracking gap detection, and compliance-guarded account intelligence views.",
   "properties": {
     "overview": {
       "type": "string",
-      "title": "B2B Tech Signals & Account Intelligence (Full 96-Column Audit)",
-      "description": "Complete engineering & compliance audit table.",
+      "title": "MarTech & Tracking Gap Overview (31 Columns)",
+      "description": "Primary agency & RevOps table with 3-axis scoring, confirmed MarTech stack, primary tracking gaps, XHR/sGTM verification, outreach-safe contacts, sales hooks, and GDPR/UWG §7 compliance.",
       "template": "{{links.apiDefaultDatasetUrl}}/items?view=overview"
     },
-    "sdrCompact": {
+    "fullAudit": {
       "type": "string",
-      "title": "SDR Compact Outbound View (20 Columns)",
-      "description": "Actionable B2B leads with MarTech hooks, DM contacts, and GDPR/UWG §7 compliance.",
-      "template": "{{links.apiDefaultDatasetUrl}}/items?view=sdr_compact"
+      "title": "Full Technical, XHR/OSINT & Compliance Audit (156 Fields)",
+      "description": "Complete engineering, 4-tier technology evidence JSON, XHR/Fetch endpoints, Google Ads Transparency, ATS hiring, KYB (GLEIF/VIES), and provenance audit table.",
+      "template": "{{links.apiDefaultDatasetUrl}}/items?view=full_audit"
+    },
+    "executiveSummary": {
+      "type": "string",
+      "title": "Run Executive Summary (SUMMARY.md)",
+      "description": "Aggregated run telemetry and KPI breakdown (valid scans, tracking gaps, XHR coverage, server-verified emails, active advertisers).",
+      "template": "{{links.apiDefaultKeyValueStoreUrl}}/records/SUMMARY.md"
     }
   }
 }
