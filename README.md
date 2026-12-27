@@ -1,56 +1,76 @@
-# B2B Lead, Email, Socials & Ad Pixel Enricher
+# MarTech Stack Intelligence & Tracking Gap Auditor
 
-A fast, low-memory Apify Actor engineered for **marketing agencies, B2B sales teams, and Clay/CRM workflows**. It enriches company domains with **prioritized decision-maker/sales emails, validated E.164 phone numbers, social media profiles, website metadata, CMS platforms, and advertising pixels** — without the high cost of a headless browser.
+Audit B2B and e-commerce MarTech stacks, first-party server-side tracking (sGTM / Zaraz), and live analytics bugs at scale. Built for **performance agencies, GA4/sGTM consultants, and Clay/RevOps teams** who want to qualify accounts by *proven technical gaps* before spending credits on contact enrichment.
 
-## Why Sales & Marketing Teams Use This Actor
+> **Important positioning note:** This Actor is a **MarTech intelligence & tracking gap auditor**, not a bulk personal email database. It is designed to sit upstream of Apollo, Prospeo, or Clay — audit 1,000 domains for a few dollars, isolate the accounts with broken GA4/Consent Mode or active ad spend, and enrich decision-maker emails only for high-intent targets.
 
-1. **CRM & CSV Ready (Flat Fields):** Alongside full arrays, every record includes flat fields (`best_email`, `primary_phone`, `linkedin_url`, `instagram_url`, `facebook_url`, `page_title`, `meta_description`) ready for instant import into Instantly, Smartlead, HubSpot, or Clay.
-2. **Smart B2B Email Ranking:** Automatically prioritizes high-value inboxes (`sales@`, `hello@`, `contact@`, and custom domain emails) while pushing compliance/legal addresses (`privacy@`, `legal@`, `datenschutz@`, `dpo@`, `jobs@`) to the bottom.
-3. **GTM & Shopify Hidden Pixel Detection:** Inspects raw `GTM-XXXXXX` container scripts and Shopify `Trekkie` / Web Pixels Manager configs to accurately detect **Meta Pixel, TikTok Pixel, Google Ads, LinkedIn Insight Tag, Klaviyo, and GA4**.
-4. **Cloudflare Email De-obfuscation:** Automatically decodes `[email protected]` (`data-cfemail`) hex-encoded emails.
-5. **Google `libphonenumber` Validation:** Formats real numbers into standard `E.164` (`+14155552671`), eliminating false-positive dates, CSS values, and product IDs.
+---
 
-## Output Example
+## Why Use This Instead of Static Tech Scanners?
+
+Most technographic scrapers only grep static HTML — missing consent-gated tags, GTM-injected pixels, and first-party server-side endpoints. This Actor combines **HTTP + GTM container unpacking + Playwright XHR/Fetch runtime inspection + OSINT** into one structured audit per domain:
+
+* **4-Tier Evidence Verification:** Every detected tool is tagged with exact proof and confidence tier:
+  1. `RUNTIME_NETWORK_VERIFIED` — live Playwright network/XHR hit or `Set-Cookie`
+  2. `CONFIGURED_IN_GTM` — extracted directly from unpacked `gtm.js` containers
+  3. `DETECTED_IN_HTML` / `DETECTED_IN_DNS` — static markup or DNS TXT/SPF/DKIM records
+  4. `allowlisted_in_csp` — explicitly labeled as unverified CSP header allowlist only
+* **First-Party sGTM & Proxy Detection:** Intercepts browser XHR/Fetch traffic to catch custom first-party tracking endpoints (e.g., `/api/collect`, `/metrics/gtag/js`, `/metrics/gs/ccm/collect`, Cloudflare Zaraz) that standard scanners miss.
+* **Actionable Tracking Gap Diagnostics:** Automatically flags proven and suspected attribution issues:
+  * `DUPLICATE_GA4_TRACKING` (runtime duplicate `/g/collect` firing or dual HTML+GTM config)
+  * `GA4_CONSENT_GATED_OR_SILENT` (GA4 configured in code/GTM with zero `/g/collect` hits after render)
+  * `EU_CONSENT_MODE_V2_GAP` (Google Ads active in EEA/UK without observable `gcs`/`gcd` parameters)
+  * `ADS_ACTIVE_NO_SERVER_SIDE_TRACKING`
+  * `HIGH_AOV_BNPL_GAP` & `HIGH_VOLUME_NO_RETURNS_PORTAL`
+* **3 Independent Scoring Axes:** Separates `account_potential_score`, `evidence_confidence_score`, and `sales_readiness_score` — and sets all numeric scores to `null` on `SCAN_FAILED` (WAF/timeout/DNS) so blocked sites never pollute your CRM.
+* **Commercial & OSINT Signals:** Verifies 30-day **Google Ads Transparency** activity, **ATS hiring** (Greenhouse, Lever, Workable, SmartRecruiters, Ashby, Personio), **KYB legal entities** (GLEIF LEI & EU VIES), DMARC/email security gateways (Proofpoint, Mimecast, IronPort), and agency partner routing (`PARTNER_PIPELINE`).
+* **Compliance-by-Design (EU / DACH / US):** Automatically detects jurisdiction (`EU_EEA_GDPR`, `UK_GDPR`, `US_CAN_SPAM`, `UA_PDP`), enforces programmatic cold-email blocks for DE/AT **§7 UWG** & statutory Impressum disclosures, and excludes `Do Not Contact` inboxes (`support@`, `legal@`, `press@`) from `best_email`.
+
+---
+
+## Real Audit Examples
+
+| Domain | Key Finding | Verification Tier | Ready-to-Use Angle |
+| :--- | :--- | :--- | :--- |
+| `webflow.com` | Duplicate GA4 firing (`G-ZVKWSS7ZRF`) + CMO identified | `RUNTIME_NETWORK_VERIFIED` | Share exact XHR trace to fix double-counted conversions |
+| `clickup.com` | 1st-party sGTM proxy (`clickup.com/metrics/gtag/js`) + VP of Marketing | `RUNTIME_NETWORK_VERIFIED_SGTM` | Benchmark CAPI event match quality & deduplication |
+| `mytheresa.com` | Google Ads active in EEA without `gcs`/`gcd` signals + GLEIF KYB | `EU_CONSENT_MODE_V2_GAP` | EEA Consent Mode v2 conversion modeling audit (LinkedIn-only via §7 UWG) |
+| `glossier.com` | 1st-party sGTM (`www.glossier.com/api/collect`) + Klaviyo + Optimizely | `RUNTIME_NETWORK_VERIFIED_SGTM` | Server-side attribution & multi-market setup review |
+| `promodo.ua` | Digital agency detected + Head of Analytics identified | `PARTNER_PIPELINE` | Route to white-label sGTM / agency partnership sequence |
+
+---
+
+## Ideal Workflow (Clay / n8n / Make)
+
+1. **Source domains** from Store Leads, BuiltWith, Apollo, or your own ICP list.
+2. **Run this Actor** in batch mode (or call it per-row in **Standby HTTP API** mode) with `scanMode: "full_audit"`.
+3. **Filter high-intent accounts:**
+   * `status` in `["success", "partial_success"]`
+   * `primary_sales_gap != null` or `ads_active_last_30d == true`
+   * `sales_readiness_status != "SCAN_FAILED"`
+4. **Enrich & launch:** Send only qualified domains to your contact waterfall (Apollo / Prospeo / LinkedIn) and inject `sales_hook` directly into your outbound sequence — respecting `outreach_compliance_block` for DACH/EU accounts.
+
+---
+
+## Input Configuration
 
 ```json
 {
-  "input_domain": "example.com",
-  "website_url": "[https://www.example.com/](https://www.example.com/)",
-  "status": "success",
-  "error_message": "",
-  "page_title": "Example Corp | B2B SaaS & Marketing Automation",
-  "meta_description": "We help e-commerce brands scale with automated workflows.",
-  "best_email": "sales@example.com",
-  "primary_phone": "+14155552671",
-  "linkedin_url": "[https://www.linkedin.com/company/example](https://www.linkedin.com/company/example)",
-  "instagram_url": "[https://www.instagram.com/example](https://www.instagram.com/example)",
-  "facebook_url": null,
-  "has_meta_pixel": true,
-  "has_tiktok_pixel": false,
-  "has_google_ads": true,
-  "has_linkedin_pixel": true,
-  "has_ga4": true,
-  "has_gtm": true,
-  "gtm_container_ids": ["GTM-ABC1234"],
-  "detected_technologies": [
-    "Google Tag Manager",
-    "Google Analytics (GA4)",
-    "Google Ads Conversion",
-    "Meta Pixel (Facebook)",
-    "LinkedIn Insight Tag",
-    "HubSpot",
-    "Webflow"
+  "domains": [
+    "webflow.com",
+    "monday.com",
+    "untuckit.com",
+    "patagonia.com",
+    "rothys.com"
   ],
-  "emails": [
-    "sales@example.com",
-    "hello@example.com",
-    "privacy@example.com"
-  ],
-  "phones": [
-    "+14155552671"
-  ],
-  "socials": {
-    "linkedin": "[https://www.linkedin.com/company/example](https://www.linkedin.com/company/example)",
-    "instagram": "[https://www.instagram.com/example](https://www.instagram.com/example)"
+  "scanMode": "full_audit",
+  "outputView": "full_audit",
+  "scanContactPages": true,
+  "unpackGtmContainers": true,
+  "defaultPhoneRegion": "US",
+  "maxConcurrency": 10,
+  "maxBrowserConcurrency": 2,
+  "proxyConfiguration": {
+    "useApifyProxy": true
   }
 }
