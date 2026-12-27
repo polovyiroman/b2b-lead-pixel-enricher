@@ -1,20 +1,20 @@
 {
-  "title": "B2B Lead Tech Stack, Pixel & Decision-Maker Enricher (v24.2)",
-  "description": "Pilot-ready B2B MarTech & Account Intelligence engine: 3-axis scoring (Account Fit, Technical Opportunity, Sales Actionability), first-party sGTM detection, operational Marketing Buyer targeting, and EU/DE §7 UWG compliance guardrails.",
+  "title": "MarTech Stack Intelligence & Tracking Gap Auditor (v24.5)",
+  "description": "Evidence-driven MarTech stack intelligence, first-party sGTM & tracking gap auditor built for performance agencies, analytics consultants, and Clay/RevOps pipelines. Features 3 independent scoring axes (Account Potential, Evidence Confidence, Sales Readiness), Playwright XHR/Fetch runtime inspection, GA4 duplicate & Consent Mode v2 gap detection, KYB (GLEIF/VIES), and programmatic DE/AT §7 UWG & EU GDPR compliance guardrails.",
   "type": "object",
   "schemaVersion": 1,
   "properties": {
     "domains": {
       "title": "Target Company Domains",
       "type": "array",
-      "description": "List of company domains or URLs to audit (e.g., breuninger.com, pipedrive.com, vovk.com). Supports bulk paste of 200+ domains with automatic canonical deduplication and holding-level outreach dedup.",
+      "description": "List of company domains or URLs to audit (e.g., webflow.com, monday.com, untuckit.com). Supports bulk paste of 200+ domains with automatic canonical deduplication and holding-level outreach dedup.",
       "editor": "stringList",
       "prefill": [
-        "pipedrive.com",
-        "gorgias.com",
-        "bergfreunde.de",
-        "huckberry.com",
-        "vovk.com"
+        "webflow.com",
+        "monday.com",
+        "untuckit.com",
+        "patagonia.com",
+        "rothys.com"
       ],
       "default": [],
       "sectionCaption": "1. Target Accounts & Output Configuration",
@@ -23,43 +23,43 @@
     "scanMode": {
       "title": "Scan Mode",
       "type": "string",
-      "description": "full_audit: HTTP + Playwright browser rescue (clicks CMP consent banners, captures first-party sGTM network requests) + full OSINT. fast_http_only: Rapid HTTP + OSINT scan without headless browser (ideal for Standby API or high-volume pre-filtering).",
+      "description": "full_audit: HTTP + Playwright browser render (clicks CMP consent banners, inspects XHR/Fetch traffic for first-party sGTM and GA4 runtime firing) + full OSINT. fast_http_only: Rapid HTTP + GTM + OSINT scan without headless browser (ideal for Standby API or high-volume pre-filtering).",
       "editor": "select",
       "enum": [
         "full_audit",
         "fast_http_only"
       ],
       "enumTitles": [
-        "Full Audit (HTTP + Playwright Rescue + sGTM Runtime + OSINT)",
+        "Full Audit (HTTP + Playwright XHR/sGTM Runtime + OSINT)",
         "Fast HTTP Only (No Browser Render — Rapid Pre-Filter / API)"
       ],
       "default": "full_audit"
     },
     "outputView": {
-      "title": "Dataset Output Schema",
+      "title": "Dataset Output Payload",
       "type": "string",
-      "description": "full_audit outputs all 144 fields (3-axis scoring, full tech evidence JSON, KYB/compliance IDs, OSINT provenance). sdr_compact outputs 46 curated sales-ready columns optimized for immediate CRM / outreach import.",
+      "description": "full_audit stores all 156 fields (3-axis scoring, 4-tier tech evidence JSON, XHR/sGTM traces, KYB/compliance IDs, OSINT provenance) — Apify Console still displays the clean 31-column Overview table by default. sdr_compact outputs 53 curated columns for lightweight webhook/CRM payloads.",
       "editor": "select",
       "enum": [
         "full_audit",
         "sdr_compact"
       ],
       "enumTitles": [
-        "Full Technical, OSINT & Compliance Audit (144 Fields)",
-        "SDR Compact Sales View (46 Actionable Columns)"
+        "Full Technical, XHR/OSINT & Compliance Audit (156 Fields — Recommended)",
+        "SDR Compact Payload (53 Actionable Columns)"
       ],
       "default": "full_audit"
     },
     "skipUnqualifiedInOutput": {
       "title": "Exclude Unreachable / NXDOMAIN Records from Dataset",
       "type": "boolean",
-      "description": "If enabled, dead domains (dns_error, unreachable, ssrf_blocked with 0 data quality) are omitted from the output dataset so your team only reviews live accounts.",
+      "description": "If enabled, dead domains (dns_error, unreachable, ssrf_blocked with null/0 data quality) are omitted from the output dataset so your team only reviews live accounts.",
       "default": false
     },
     "scanContactPages": {
-      "title": "Deep Crawl Contact, Team, About & Impressum Pages",
+      "title": "Crawl Team, About, Contact & Impressum Pages",
       "type": "boolean",
-      "description": "Automatically discovers and crawls leadership, team, about, contact, and statutory Impressum pages (respecting robots.txt) to locate operational Marketing Buyers (CMO, Head of Digital, Head of E-commerce) and corporate contacts.",
+      "description": "Automatically discovers and crawls leadership, team, about, contact, and statutory Impressum pages (respecting robots.txt) to identify Marketing Buyers (CMO, Head of Digital, Head of E-commerce) and corporate contact channels.",
       "default": true,
       "sectionCaption": "2. Deep Tech Stack, OSINT & Extraction Controls",
       "sectionDescription": "Fine-tune GTM unpacking, OSINT enrichment, regional phone parsing, and concurrency."
@@ -73,7 +73,7 @@
     "disableDeepOsint": {
       "title": "Disable Deep OSINT Wave (Ads Transparency, ATS Hiring, DNS/TLS, KYB)",
       "type": "boolean",
-      "description": "Turn on to skip secondary OSINT lookups (Google Ads Transparency RPC, Greenhouse/Lever/Personio ATS job counts, DoH DMARC/SEG, TLS X.509, Wikidata, EU VIES/GLEIF) for faster minimal runs.",
+      "description": "Turn on to skip secondary OSINT lookups (Google Ads Transparency RPC, Greenhouse/Lever/Workable/Personio ATS job counts, DoH DMARC/SEG, TLS X.509, Wikidata, EU VIES/GLEIF) for faster minimal runs.",
       "default": false
     },
     "defaultPhoneRegion": {
@@ -87,23 +87,23 @@
     "maxConcurrency": {
       "title": "Max HTTP/OSINT Concurrency",
       "type": "integer",
-      "description": "Number of domains processed concurrently in the async HTTP/OSINT pool (15 to 30).",
-      "default": 25,
-      "minimum": 15,
-      "maximum": 30
+      "description": "Number of domains processed concurrently in the async HTTP/OSINT pool (1 to 20). Default 10 balances throughput and rate-limit stability.",
+      "default": 10,
+      "minimum": 1,
+      "maximum": 20
     },
     "maxBrowserConcurrency": {
       "title": "Max Playwright Browser Concurrency",
       "type": "integer",
-      "description": "Maximum concurrent headless Chromium contexts for WAF rescue and consent-gated rendering (1 to 8). Keep at 2 for 4GB RAM containers.",
+      "description": "Maximum concurrent headless Chromium contexts for XHR/sGTM inspection and WAF rescue (1 to 3). Recommended: 2 on 2048 MB containers (automatically capped to 1 on 1024 MB containers to prevent OOM).",
       "default": 2,
       "minimum": 1,
-      "maximum": 8
+      "maximum": 3
     },
     "forceFreshScan": {
       "title": "Force 100% Fresh Live Scan (Ignore Cache)",
       "type": "boolean",
-      "description": "Ignores the Apify Key-Value domain cache and executes a completely fresh live crawl for every domain. Recommended for blind QA tests and fresh pilot audits.",
+      "description": "Ignores the Apify Key-Value domain cache and executes a completely fresh live crawl for every domain. Recommended for QA benchmarks and fresh client audits.",
       "default": false,
       "sectionCaption": "3. Cache Freshness, Anti-Bot WAF & Webhook Integration",
       "sectionDescription": "Control snapshot caching, proxy routing, and automated downstream delivery."
@@ -125,7 +125,7 @@
     "proxyConfiguration": {
       "title": "Proxy Configuration",
       "type": "object",
-      "description": "Apify Proxy settings for HTTP retries and Playwright fallback. Datacenter or Automatic proxy is recommended; RESIDENTIAL proxy is used selectively for WAF escalation with automatic fallback to standard pool.",
+      "description": "Apify Proxy settings for HTTP retries, Google Ads 429 fallback, and Playwright WAF escalation. Automatic/Datacenter proxy is recommended; RESIDENTIAL proxy is used selectively on WAF blocks.",
       "editor": "proxy",
       "default": {
         "useApifyProxy": true
@@ -134,22 +134,22 @@
     "webhookUrl": {
       "title": "Completion Webhook URL (Optional)",
       "type": "string",
-      "description": "Public HTTPS endpoint (e.g., Make, n8n, Zapier, CRM webhook) to receive a POST JSON payload with run telemetry and up to 250 enriched records upon completion.",
+      "description": "Public HTTPS endpoint (e.g., Clay, Make, n8n, Zapier, CRM webhook) to receive a POST JSON payload with run telemetry and up to 250 enriched records upon completion.",
       "editor": "textfield"
     },
     "serperApiKey": {
       "title": "Serper.dev API Key (Optional — LinkedIn Marketing Buyer X-Ray)",
       "type": "string",
-      "description": "Optional Google SERP API key to automatically enrich operational Marketing Buyers (CMO, Head of Digital, Head of E-commerce) via LinkedIn X-Ray when only CEO/Founder or no DM is listed on-site.",
+      "description": "Optional Google SERP API key to enrich operational Marketing Buyers (CMO, Head of Digital, Head of E-commerce) via LinkedIn X-Ray when only CEO/Founder or no DM is listed on-site.",
       "editor": "textfield",
       "isSecret": true,
-      "sectionCaption": "4. Optional External Enrichment & Verification Keys",
+      "sectionCaption": "4. Optional External Enrichment & Verification Keys (BYOK)",
       "sectionDescription": "Bring your own keys to unlock automated LinkedIn DM discovery and SMTP-level email verification."
     },
     "reoonApiKey": {
       "title": "Reoon Email Verifier API Key (Optional)",
       "type": "string",
-      "description": "Optional Reoon API key to verify predicted decision-maker corporate email patterns in real time.",
+      "description": "Optional Reoon API key to verify predicted decision-maker corporate email patterns in real time (suppressed automatically on DACH §7 UWG compliance-blocked domains).",
       "editor": "textfield",
       "isSecret": true
     },
