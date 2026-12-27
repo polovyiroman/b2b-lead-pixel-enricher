@@ -577,7 +577,8 @@ def _ensure_full_v24_schema(rec: dict, canonical_domain: str, default_region: st
         comp_blk, bool(company_li_people), buying_intent_count=len(buying_intent), scan_completeness=scan_comp,
     )
     rec['sales_readiness_status'] = derive_sales_readiness_status(
-        cat_str, acc_pot, ev_conf, sales_readiness, dm_buyer_fit, comp_blk, scan_completeness=scan_comp
+        cat_str, acc_pot, ev_conf, sales_readiness, dm_buyer_fit, comp_blk,
+        scan_completeness=scan_comp, contactability_level=contact_lvl,
     )
     rec['account_potential_score'] = acc_pot
     rec['evidence_confidence_score'] = ev_conf
@@ -642,7 +643,7 @@ async def publish_apify_run_executive_summary(metrics: Dict[str, int], is_final:
         await Actor.set_status_message(status_msg)
         if is_final and total > 0:
             summary_md = (
-                f"# B2B MarTech & Account Intelligence v24.5 (Build 0.0.314) — Executive Summary\n\n"
+                f"# B2B MarTech & Account Intelligence v24.5 (Build 0.0.315) — Executive Summary\n\n"
                 f"| Metric | Count | Share |\n|---|---|---|\n"
                 f"| **Total Domains Processed** | **{total}** | 100% |\n"
                 f"| **Successfully Scanned Domains** | **{metrics.get('valid_scanned', 0)}** | {round(metrics.get('valid_scanned', 0) * 100 / max(1, total))}% |\n"
@@ -1614,7 +1615,6 @@ async def process_domain(
     hiring_mkt_roles = ats_info.get('hiring_marketing_or_data_roles')
     raw_skus = wk_info.get('sitemap_estimated_skus')
     catalog_skus = int(raw_skus) if (raw_skus is not None and int(raw_skus) > 0) else None
-    # Не-маркетплейс SaaS не має товарного каталогу SKU (фікс intercom.com: 137)
     if company_category == 'SaaS / Marketplace / Tech Platform' and not is_mp_platform:
         catalog_skus = None
 
@@ -1659,7 +1659,7 @@ async def process_domain(
         if tech_info.get('duplicate_ga4_ids'):
             primary_sales_gap = 'DUPLICATE_GA4_TRACKING'
             sales_gap_confidence = 'RUNTIME_NETWORK_VERIFIED' if tech_info.get('duplicate_ga4_runtime_confirmed') else 'issue_suspected'
-        elif tech_info.get('tag_runtime_status') == 'CONSENT_GATED_OR_SILENT' and xhr_analyzed:
+        elif tech_info.get('tag_runtime_status') == 'CONSENT_GATED_OR_SILENT' and xhr_analyzed and not tech_info.get('has_sgtm'):
             primary_sales_gap, sales_gap_confidence = 'GA4_CONSENT_GATED_OR_SILENT', 'issue_confirmed'
         elif is_eu_gdpr and tech_info.get('has_google_ads') and gads_tier != 'allowlisted_in_csp' and not tech_info.get('has_consent_mode_v2_signals') and scan_comp == 'full':
             primary_sales_gap = 'EU_CONSENT_MODE_V2_GAP'
@@ -1737,6 +1737,7 @@ async def process_domain(
     sales_readiness_status = derive_sales_readiness_status(
         company_category, account_potential_score, evidence_confidence_score, sales_readiness_score,
         dm_buyer_fit_status, compliance_blocked=compliance_blocked, scan_completeness=scan_comp,
+        contactability_level=contactability_lvl,
     )
     actionable_priority = compute_actionable_priority_score(
         account_potential_score, evidence_confidence_score, sales_readiness_score,
@@ -1966,7 +1967,6 @@ async def main() -> None:
         except Exception:
             res_cfg = None
 
-        # Автоматичний захист від OOM: на 1024MB контейнерах строго 1 Chromium-контекст
         try:
             container_mem_mb = int(os.environ.get('APIFY_MEMORY_MBYTES') or os.environ.get('ACTOR_MEMORY_MBYTES') or '1024')
         except Exception:
