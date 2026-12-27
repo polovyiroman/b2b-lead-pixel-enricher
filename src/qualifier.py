@@ -846,11 +846,6 @@ def compute_evidence_confidence_score(
     is_cached_or_seed: bool = False,
     tech_verification_tiers: Optional[Dict[str, str]] = None,
 ) -> Optional[int]:
-    """
-    Вісь 2 (v24.5 / Build 0.0.314) — Evidence Confidence Score (0–100 або None при `scan_failed`):
-    Оцінює рівень доведеності даних із урахуванням підтвердженого TLS і без обнулення живих сайтів
-    із підтвердженим GTM/DNS/HTML стеком при збої опціонального Playwright.
-    """
     if is_scan_failed_completeness(scan_completeness):
         return None
 
@@ -1117,7 +1112,13 @@ def derive_sales_readiness_status(
     dm_buyer_fit_status: str,
     compliance_blocked: bool = False,
     scan_completeness: str = 'full',
+    contactability_level: str = 'direct_dm_verified',
 ) -> str:
+    """
+    Build 0.0.315: Для статусу `SALES_READY` обов'язково потрібен реальний канал зв'язку
+    (`contactability_level in ('direct_dm_verified', 'role_inbox_ready')`), щоб записи
+    без email і без LinkedIn (як webflow.com) не ламали автоматизовані CRM-секвенції.
+    """
     if (
         is_scan_failed_completeness(scan_completeness)
         or account_potential_score is None
@@ -1133,6 +1134,7 @@ def derive_sales_readiness_status(
         sales_readiness_score >= 70
         and evidence_confidence_score >= 55
         and dm_buyer_fit_status == 'direct_marketing_buyer'
+        and contactability_level in ('direct_dm_verified', 'role_inbox_ready')
         and not compliance_blocked
     ):
         return 'SALES_READY'
@@ -2026,7 +2028,8 @@ def build_manual_seed_record(
         cat, dm_buyer_fit, contact_lvl, ev_conf, tech_opp, em_conf, comp_blk, bool(company_li_people_url), 0
     )
     readiness_status = derive_sales_readiness_status(
-        cat, acc_pot, ev_conf, sales_readiness, dm_buyer_fit, comp_blk
+        cat, acc_pot, ev_conf, sales_readiness, dm_buyer_fit, comp_blk,
+        contactability_level=contact_lvl,
     )
     actionable_score = compute_actionable_priority_score(acc_pot, ev_conf, sales_readiness, cat)
 
