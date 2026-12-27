@@ -209,6 +209,114 @@ AGENCY_NAME_MARKERS = (
     "publicis", "omd", "dentsu", "havas", "netpeak", "promodo", "inweb"
 )
 
+DM_BAD_NAME_TOKENS_RE = re.compile(
+    r'\b(?:former|ex-|investor|investors|advisor|advisors|board|angel|angels|backed)\b',
+    re.IGNORECASE,
+)
+DM_INVESTOR_OR_FORMER_CTX_RE = re.compile(
+    r'\b(?:former\s+(?:ceo|cto|cmo|coo|founder|president)|ex-(?:ceo|founder)|'
+    r'angel\s+investor|our\s+investors|backed\s+by|advisory\s+board|board\s+of\s+directors)\b',
+    re.IGNORECASE,
+)
+DM_EXTERNAL_ORG_ROLE_RE = re.compile(
+    r'\b(?:ceo|co-?founder|founder|president)\s+(?:of|at)\s+([A-Za-z0-9][A-Za-z0-9.\-]{1,28})',
+    re.IGNORECASE,
+)
+
+
+def _is_external_or_former_dm(name: str, page_text: str, brand_root: str) -> bool:
+    if not name:
+        return True
+    if DM_BAD_NAME_TOKENS_RE.search(name):
+        return True
+    if not page_text:
+        return False
+
+    name_low = name.lower()
+    text_low = page_text.lower()
+    idx = text_low.find(name_low)
+    if idx == -1:
+        return False
+
+    win_start = max(0, idx - 120)
+    win_end = min(len(page_text), idx + len(name) + 140)
+    window = page_text[win_start:win_end]
+
+    if DM_INVESTOR_OR_FORMER_CTX_RE.search(window):
+        return True
+
+    b_low = (brand_root or '').lower().strip()
+    for m in DM_EXTERNAL_ORG_ROLE_RE.finditer(window):
+        ext_org = m.group(1).lower().strip('.,;:')
+        if ext_org in ('the', 'our', 'a', 'this', 'company'):
+            continue
+        if b_low and (b_low in ext_org or ext_org in b_low):
+            continue
+        return True
+
+    return False
+
+
+def _sanitize_external_and_former_dms(
+    dm_name: Optional[str],
+    dm_role: Optional[str],
+    dm_linkedin_url: Optional[str],
+    dm_source_url: Optional[str],
+    decision_makers_found_str: Optional[str],
+    decision_makers_json_str: Optional[str],
+    pages_with_urls: list[tuple[str, str, str]],
+    brand_root: str,
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str], Optional[str], Optional[str]]:
+    if not dm_name and not decision_makers_json_str:
+        return dm_name, dm_role, dm_linkedin_url, dm_source_url, decision_makers_found_str, decision_makers_json_str
+
+    url_to_text = {u: txt for u, _, txt in (pages_with_urls or [])}
+    combined_text = ' '.join(txt for _, _, txt in (pages_with_urls or []) if txt)
+
+    parsed_list: list[dict] = []
+    if decision_makers_json_str:
+        try:
+            raw = json.loads(decision_makers_json_str)
+            if isinstance(raw, list):
+                parsed_list = [x for x in raw if isinstance(x, dict)]
+        except Exception:
+            parsed_list = []
+
+    if not parsed_list and dm_name:
+        src_txt = url_to_text.get(dm_source_url or '', combined_text)
+        if _is_external_or_former_dm(dm_name, src_txt, brand_root):
+            return None, None, None, None, None, None
+        return dm_name, dm_role, dm_linkedin_url, dm_source_url, decision_makers_found_str, decision_makers_json_str
+
+    cleaned: list[dict] = []
+    seen_names: Set[str] = set()
+    for item in parsed_list:
+        n = str(item.get('name') or '').strip()
+        src_u = str(item.get('source_url') or dm_source_url or '')
+        src_txt = url_to_text.get(src_u, combined_text)
+        if not n or _is_external_or_former_dm(n, src_txt, brand_root):
+            continue
+        n_key = n.lower()
+        if n_key in seen_names:
+            continue
+        seen_names.add(n_key)
+        cleaned.append(item)
+
+    if not cleaned:
+        return None, None, None, None, None, None
+
+    top = cleaned[0]
+    new_dm_name = top.get('name')
+    new_dm_role = top.get('role') or dm_role
+    new_dm_li = top.get('linkedin_url') if top.get('linkedin_url') is not None else (dm_linkedin_url if new_dm_name == dm_name else None)
+    new_dm_src = top.get('source_url') or dm_source_url
+    new_found_str = '; '.join(
+        f"{x.get('name')} ({x.get('role')}) [{x.get('source_url') or new_dm_src or ''}]"
+        for x in cleaned
+    )
+    new_json_str = json.dumps(cleaned, ensure_ascii=False)
+    return new_dm_name, new_dm_role, new_dm_li, new_dm_src, new_found_str, new_json_str
+
 
 async def run_osint_tasks_with_time_budget(
     named_coros: Dict[str, Coroutine[Any, Any, Any]],
@@ -324,6 +432,9 @@ def _ensure_full_v24_schema(rec: dict, canonical_domain: str, default_region: st
         else derive_scan_failure_class(rec.get('status'), str(rec.get('error_message') or ''))
     )
     is_scan_failed = bool(scan_fail_cls)
+
+    if rec.get('linkedin_url') and '/in/' in str(rec['linkedin_url']).lower():
+        rec['linkedin_url'] = None
 
     norm_dm, norm_fn, norm_ln = _normalize_inverted_dm_name(rec.get('decision_maker_name'))
     if norm_dm:
@@ -449,6 +560,9 @@ def _ensure_full_v24_schema(rec: dict, canonical_domain: str, default_region: st
                 dm_role=rec.get('decision_maker_role'), dm_buyer_fit_status=dm_buyer_fit,
                 company_linkedin_people_url=company_li_people,
             )
+    elif is_eu_cached and rec.get('dm_predicted_email') and str(rec.get('dm_predicted_email_status') or '').startswith('pattern_estimated'):
+        rec['dm_predicted_email'] = None
+        rec['dm_predicted_email_status'] = 'suppressed_eu_gdpr_hypothesis'
 
     tz_info = resolve_prospect_timezone_and_locale_v23(
         canonical_domain, rec.get('e164_phone'), c_hint, '',
@@ -661,7 +775,7 @@ async def publish_apify_run_executive_summary(metrics: Dict[str, int], is_final:
         await Actor.set_status_message(status_msg)
         if is_final and total > 0:
             summary_md = (
-                f"# MarTech Stack Intelligence & Tracking Gap Auditor v24.5 (Build 0.0.316) — Executive Summary\n\n"
+                f"# MarTech Stack Intelligence & Tracking Gap Auditor v24.5 (Build 0.0.318) — Executive Summary\n\n"
                 f"| Metric | Count | Share |\n|---|---|---|\n"
                 f"| **Total Domains Processed** | **{total}** | 100% |\n"
                 f"| **Successfully Scanned Domains** | **{metrics.get('valid_scanned', 0)}** | {round(metrics.get('valid_scanned', 0) * 100 / max(1, total))}% |\n"
@@ -751,7 +865,7 @@ async def _send_completion_webhook(
         Actor.log.warning(f'[WEBHOOK SKIP] Unsafe host rejected: {parsed_wh.netloc}')
         return
     payload = {
-        'event': 'b2b_lead_pixel_enricher.run_completed', 'version': '24.5', 'summary': run_telemetry,
+        'event': 'martech_stack_tracking_auditor.run_completed', 'version': '24.5', 'summary': run_telemetry,
         'records_count': len(records),
         'sales_ready_count': sum(1 for r in records if r.get('sales_readiness_status') == 'SALES_READY'),
         'escalation_needed_count': sum(1 for r in records if r.get('sales_readiness_status') == 'ESCALATION_NEEDED'),
@@ -1494,6 +1608,14 @@ async def process_domain(
     dm_name, dm_role, decision_makers_found_str = sanitize_cached_dms(
         dm_name, dm_role, decision_makers_found_str, brand_root, dm_linkedin_url, fallback_source_url=dm_fallback_url
     )
+    decision_makers_json_str = build_decision_makers_json_from_summary(decision_makers_found_str, dm_linkedin_url, dm_fallback_url)
+
+    # P0 Build 0.0.318: відсікаємо сторонніх інвесторів та колишніх CEO інших компаній
+    dm_name, dm_role, dm_linkedin_url, dm_source_url, decision_makers_found_str, decision_makers_json_str = _sanitize_external_and_former_dms(
+        dm_name, dm_role, dm_linkedin_url, dm_source_url, decision_makers_found_str,
+        decision_makers_json_str, pages_with_urls, brand_root,
+    )
+
     if not dm_name:
         dm_source_url = dm_source_type = dm_linkedin_url = None
         decision_maker_scope = 'none'
@@ -1502,7 +1624,6 @@ async def process_domain(
 
     dm_name, dm_first_name, dm_last_name = _normalize_inverted_dm_name(dm_name)
     dm_buyer_fit_status = classify_dm_buyer_fit(dm_name, dm_role)
-    decision_makers_json_str = build_decision_makers_json_from_summary(decision_makers_found_str, dm_linkedin_url, dm_fallback_url)
     if decision_makers_json_str:
         try:
             _parsed_dms = json.loads(decision_makers_json_str)
@@ -1596,7 +1717,11 @@ async def process_domain(
         else:
             email_source_note = dnc_note
 
+    # P0 Build 0.0.318: У компанійний linkedin_url не допускаємо особисті профілі /in/
     linkedin_url = socials_with_source.get('linkedin', (None, None))[0]
+    if linkedin_url and '/in/' in linkedin_url.lower():
+        linkedin_url = None
+
     company_li_people_url = build_company_linkedin_people_url(linkedin_url, canonical_domain)
     data_sensitivity = derive_data_source_sensitivity(dm_source_type, email_source_type, gdpr_jurisdiction)
     compliance_blocked, compliance_block_code = is_cold_email_compliance_blocked(
@@ -1604,7 +1729,7 @@ async def process_domain(
         has_confirmed_legitimate_interest=False, input_domain=domain_key, eu_vat=resolved_eu_vat, official_address=resolved_official_address,
     )
 
-    # P0 Build 0.0.316: Обнуляти dm_predicted_email при DACH §7 UWG / EU Impressum блоці
+    # P0 Build 0.0.316 + 0.0.318: Обнуляти dm_predicted_email при DACH-блоці та для всіх EU/UK/CH GDPR гіпотез
     if compliance_blocked and dm_predicted_email:
         dm_predicted_email = None
         dm_predicted_email_status = 'suppressed_compliance_block'
@@ -1614,6 +1739,15 @@ async def process_domain(
                 email_source_note = f'DM email hypothesis suppressed ({compliance_block_code})'
             else:
                 email_source_note = f'{clean_note} | DM email hypothesis suppressed ({compliance_block_code})'
+    elif is_eu_gdpr and dm_predicted_email and str(dm_predicted_email_status or '').startswith('pattern_estimated'):
+        dm_predicted_email = None
+        dm_predicted_email_status = 'suppressed_eu_gdpr_hypothesis'
+        if email_source_note and 'DM Email Pattern Hypothesis' in email_source_note:
+            clean_note = email_source_note.split(' | DM Email Pattern Hypothesis', 1)[0]
+            if clean_note.startswith('DM Email Pattern Hypothesis'):
+                email_source_note = f'DM email hypothesis suppressed ({gdpr_jurisdiction})'
+            else:
+                email_source_note = f'{clean_note} | DM email hypothesis suppressed ({gdpr_jurisdiction})'
 
     sales_readiness_verdict, icp_fit_tier, technical_signal_strength, contact_quality_tier, enrichment_status, confidence_warning, detected_signals, sales_opportunity, next_best_action = evaluate_qualification_v180(
         company_category, tech_info, best_email, best_email_type, primary_phone, dm_name, dm_role,
